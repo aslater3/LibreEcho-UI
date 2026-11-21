@@ -503,6 +503,9 @@ render the existing unsupported state without logging an HTTP error.
     "volume_leveling": false,
     "reply_volume": 50,
     "reply_volume_custom": false,
+    "duck_percent": 25,
+    "duck_percent_custom": false,
+    "duck_while_listening": false,
     "eq": { "preset": "flat", "bass": 0, "low_mid": 0, "high_mid": 0, "treble": 0 },
     "boost_db": 0,
     "microphone_mix": "beamformer",
@@ -532,6 +535,8 @@ Update audio settings.
   "tts_voice": "southern-female",
   "volume_leveling": true,
   "reply_volume": 35,
+  "duck_percent": 5,
+  "duck_while_listening": true,
   "eq": { "preset": "vocal" },
   "boost_db": 3
 }
@@ -574,6 +579,32 @@ before anything changes. Home Assistant sees the same level as the `Reply
 volume` number entity (config category, 0–100 %); setting it there sets a
 separate level. The audible effect needs a LibreEcho-Platform audio engine
 that reads `reply.volume` (0.14.6 and later); older engines ignore it.
+
+`duck_percent` (integer `0`–`100`) is the residual media level while music and
+other media are ducked under higher-priority audio — voice turns,
+announcements and chimes. `0` mutes media completely while ducked. It is
+persisted by audiod and published for the audio engine as
+`/run/libreecho-audio/duck.volume` (a plain percent, like `reply.volume`).
+`"duck_percent_custom": false` returns ducking to the engine's compiled
+default (about 25 percent; the runtime file is then absent). Alarms always
+mute media fully regardless of this setting. GET reports `duck_percent`
+(the level in effect, equal to the engine default while following) and
+`duck_percent_custom`. An out-of-range or non-integer `duck_percent`, a
+non-boolean `duck_percent_custom`, or `duck_percent_custom: true` without
+`duck_percent` is rejected with `400` before anything changes. The audible
+effect needs a LibreEcho-Platform audio engine that reads `duck.volume`;
+older engines keep their compiled duck level.
+
+`duck_while_listening` (boolean, off by default) keeps media ducked through
+the whole listening window — from the wake word or button through listening
+and thinking to the end of the reply — instead of only while the device
+actually plays priority audio (chime, announcement, reply). It is persisted
+by audiod and published as the `duck.listen` marker in
+`/run/libreecho-audio/`; while it is present, esphomed marks the engine's
+`voice.hold` whenever a turn waits, and the engine applies `duck_percent`
+for the whole turn. A non-boolean value is rejected with `400`. The audible
+effect needs a LibreEcho-Platform audio engine that reads `voice.hold`
+and an esphomed that writes it; on older components the flag has no effect.
 
 `eq` is the owner's four-band equaliser: `bass` (low shelf), `low_mid`
 (peaking, 400 Hz), `high_mid` (peaking, 2.5 kHz) and `treble` (high shelf),

@@ -446,6 +446,36 @@ class CancelRequest(Daemon):
   self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));time.sleep(.1);self.control();self.s.sendall(frame(62,b'\x0d'+struct.pack('<I',404)));self.s.settimeout(.3)
   with self.assertRaises(TimeoutError):receive(self.s)
   self.assertNotEqual(json.loads((self.p/'status.json').read_text())['last_result'],'cancelled')
+ # Whole-turn duck hold: while audiod's duck.listen marker exists, a waiting
+ # turn marks the engine's voice.hold beside the bus; the marker ends with
+ # the turn, and neither direction writes filler frames into system.pcm.
+ def wait_file(self,path,there=True,secs=2):
+  end=time.monotonic()+secs
+  while time.monotonic()<end and path.exists()!=there:time.sleep(.01)
+  self.assertEqual(path.exists(),there,str(path))
+ def test_duck_hold_marks_voice_hold_while_thinking(self):
+  (self.p/'duck.listen').write_text('')
+  self.start(True);hold=self.p/'voice.hold';self.wait_file(hold)
+  (self.p/'duck.listen').unlink();self.wait_file(hold,False) # the owner setting is polled every tick
+  self.control();self.cancelled()
+ def test_no_duck_hold_without_the_owner_enable(self):
+  self.start(True);time.sleep(.3)
+  self.assertFalse((self.p/'voice.hold').exists(),'no voice.hold without duck.listen')
+  self.control();self.cancelled()
+ def test_duck_hold_ends_with_the_turn(self):
+  (self.p/'duck.listen').write_text('')
+  self.start(True);hold=self.p/'voice.hold';self.wait_file(hold)
+  self.control();self.cancelled();self.wait_file(hold,False)
+ def test_duck_hold_ends_when_the_reply_plays(self):
+  (self.p/'duck.listen').write_text('')
+  self.start(True);hold=self.p/'voice.hold';self.wait_file(hold)
+  url=self.wav_url();self.s.sendall(frame(92,num(1,8)+text(2,text(1,'url')+text(2,url))))
+  end=time.monotonic()+2
+  while time.monotonic()<end and not self.sound():
+   with contextlib.suppress(BlockingIOError):self.busbytes+=os.read(self.busfd,65536)
+   time.sleep(.01)
+  self.assertTrue(self.sound(),'the reply was playing');self.wait_file(hold,False)
+  self.control();self.cancelled()
 # #401: steady room noise in, what Home Assistant receives out.
 def steady_noise(count,seed=401):
  r=random.Random(seed);return [max(-32768,min(32767,int(r.gauss(0,800)))) for _ in range(count)]
