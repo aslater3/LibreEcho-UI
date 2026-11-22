@@ -509,6 +509,7 @@ render the existing unsupported state without logging an HTTP error.
     "boost_db": 0,
     "microphone_mix": "beamformer",
     "microphone_lane": -1,
+    "microphone_antibeam_available": true,
     "tts_voice": "southern-female",
     "tts_voices": [
       { "id": "southern-female", "name": "Southern English — female" },
@@ -543,7 +544,11 @@ Update audio settings.
 All fields are optional. `microphone_mix` chooses how the four speech
 microphones become the mono voice stream: `beamformer` (the default; fixed
 beams, following the strongest talker), `average` (the mean of the four
-speech microphones) or `single` (the lowest-numbered speech microphone). It
+speech microphones), `single` (the lowest-numbered speech microphone) or
+`antibeam` (a spatial null against the measured speaker-to-microphone path;
+only offered when `microphone_antibeam_available` is true, which requires
+shipped or device-calibrated IR taps for the device model — `set_mix`
+rejects `antibeam` otherwise). It
 is persisted, applied to the running voice stream without a restart, and an
 unknown value is rejected with `400`. `microphone_lane` picks the array
 microphone used by `single`: `0` to `6` is array microphone 1 to 7, and `-1`

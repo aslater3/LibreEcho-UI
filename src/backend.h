@@ -41,6 +41,9 @@ struct le_audio_state { int volume, microphone_gain, notification_volume, muted,
  char microphone_mix[16];
  /* Array lane (0-6) used by the single mode; -1 is automatic (lowest selected lane). */
  int microphone_lane;
+ /* 1 when the measured anti-beam IR loaded for this device model, so the
+    antibeam mix mode is selectable; 0 on models without shipped taps. */
+ int microphone_antibeam_available;
  /* Owner four-band equaliser (owner_eq.h): band gains in half-decibels
     (bass, low_mid, high_mid, treble; -12..12 = -6..+6 dB) and the display
     preset name ("" means flat). boost_db is the speaker boost: 0, 3 or 6. */

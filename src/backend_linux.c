@@ -1460,6 +1460,7 @@ static void read_microphone_mix(struct le_audio_state *o)
 
     strcpy(o->microphone_mix, "beamformer");
     o->microphone_lane = -1;
+    o->microphone_antibeam_available = 0;
     if (adapter_command(LE_ADAPTER_MIC_SOCK, "status", NULL,
                         response, sizeof(response)) != LE_OK)
         return;
@@ -1468,6 +1469,11 @@ static void read_microphone_mix(struct le_audio_state *o)
     if (json_get_int(response, "microphone_lane", &lane) > 0 &&
         lane >= -1 && lane <= 6)
         o->microphone_lane = lane;
+    {
+        int available = 0;
+        if (json_get_bool(response, "antibeam_available", &available) > 0)
+            o->microphone_antibeam_available = available;
+    }
 }
 
 static int microphone_mix(struct le_backend *b, const char *mode)
@@ -1475,7 +1481,7 @@ static int microphone_mix(struct le_backend *b, const char *mode)
     char args[48];
     (void)b;
     if (!mode || (strcmp(mode, "beamformer") && strcmp(mode, "average") &&
-                  strcmp(mode, "single")))
+                  strcmp(mode, "single") && strcmp(mode, "antibeam")))
         return LE_INVALID;
     snprintf(args, sizeof(args), "{\"mode\":\"%s\"}", mode);
     return adapter_json_command(LE_ADAPTER_MIC_SOCK, "set_mix", args);

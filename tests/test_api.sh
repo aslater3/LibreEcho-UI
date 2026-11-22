@@ -568,6 +568,9 @@ code=$(curl -sS -o /tmp/le-voice-invalid.out -w '%{http_code}' -X PUT "$URL/api/
 [ "$code" = 400 ]
 # Microphone mixing: beamformer by default, persisted choice, unknown mode rejected.
 curl -fsS "$URL/api/v1/audio" | grep -q '"microphone_mix":"beamformer"'
+# microphone_antibeam_available is reported whenever micd answers; the mock
+# backend has no measured IR, so the antibeam mix option is not offered.
+curl -fsS "$URL/api/v1/audio" | grep -q '"microphone_antibeam_available":false'
 curl -fsS -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"microphone_mix":"average"}' | grep -q '"microphone_mix":"average"'
 curl -fsS "$URL/api/v1/audio" | grep -q '"microphone_mix":"average"'
 code=$(curl -sS -o /tmp/le-mix-invalid.out -w '%{http_code}' -X PUT "$URL/api/v1/audio" -H "$CSRF" -H 'Content-Type: application/json' --data '{"microphone_mix":"echo"}')
