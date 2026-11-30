@@ -309,8 +309,110 @@ static void test_mix_modes(void)
     puts("mic-beamformer: mix modes parse, average and pick a lane");
 }
 
+/*
+ * Anti-beam (#551): a speaker heard through a known per-microphone impulse
+ * response is projected out.  Each lane hears the reference through its own
+ * short IR; with the null loaded and rendering, the output must sit far
+ * below the beam-select output of the same capture.  The taps sit in a wide
+ * [channel][512] table, as micd keeps them, to pin the stride handling.
+ */
+#define AB_TAPS 24
+#define AB_STRIDE 512
+static int16_t ab_table[LE_VOICE_LOGICAL_CHANNELS][AB_STRIDE];
+
+static void ab_make_ir(void)
+{
+    unsigned int c;
+
+    memset(ab_table, 0, sizeof(ab_table));
+    for (c = 0; c < LE_VOICE_LOGICAL_CHANNELS; ++c) {
+        ab_table[c][2 + 2 * c] = (int16_t)(12000 + 1500 * (int)c);
+        ab_table[c][5 + 2 * c] = (int16_t)(-4000 + 700 * (int)c);
+        ab_table[c][AB_TAPS - 1 - c] = 1500;
+    }
+}
+
+static double ab_run(int antibeam)
+{
+    static int16_t out[FRAMES];
+    float history[AB_TAPS];
+    unsigned int seed = 99;
+    size_t i;
+
+    memset(history, 0, sizeof(history));
+    CHECK(le_beamformer_init(&bf, LE_BEAM_ALL_MIC_MASK,
+                             LE_BEAM_DEFAULT_BEAMS) == 0);
+    CHECK(le_beamformer_antibeam_load(&bf, &ab_table[0][0], AB_TAPS,
+                                      AB_STRIDE, LE_VOICE_LOGICAL_CHANNELS,
+                                      0) == 0);
+    CHECK(bf.antibeam == 0);
+    bf.antibeam = antibeam;
+    for (i = 0; i < FRAMES; ++i) {
+        int16_t lanes[LE_VOICE_LOGICAL_CHANNELS];
+        unsigned int c, t;
+
+        memmove(history + 1, history, sizeof(history) - sizeof(history[0]));
+        seed = seed * 1103515245U + 12345U;
+        history[0] = (float)((int)((seed >> 16) % 8001) - 4000);
+        for (c = 0; c < LE_VOICE_LOGICAL_CHANNELS; ++c) {
+            double acc = 0.0;
+
+            for (t = 0; t < AB_TAPS; ++t)
+                acc += history[t] * (double)ab_table[c][t] / 32768.0;
+            lanes[c] = (int16_t)lrint(acc);
+        }
+        out[i] = le_beamformer_sample(&bf, lanes);
+    }
+    return rms_tail(out, FRAMES, LE_VOICE_RATE / 2);
+}
+
+static void test_antibeam_projection_null(void)
+{
+    double plain, nulled;
+
+    ab_make_ir();
+    plain = ab_run(0);
+    nulled = ab_run(1);
+    printf("antibeam: beam-select %.1f RMS, projected %.1f RMS (%.1f dB)\n",
+           plain, nulled, 20.0 * log10((nulled + 1e-9) / plain));
+    CHECK(plain > 100.0);
+    CHECK(nulled < plain * 0.1);   /* at least 20 dB down */
+}
+
+/* The same taps loaded with a tight and a wide stride give the same H(k). */
+static void test_antibeam_stride(void)
+{
+    static struct le_beamformer tight;
+    static int16_t packed[LE_VOICE_LOGICAL_CHANNELS * AB_TAPS];
+    unsigned int c;
+
+    ab_make_ir();
+    for (c = 0; c < LE_VOICE_LOGICAL_CHANNELS; ++c)
+        memcpy(packed + c * AB_TAPS, ab_table[c], AB_TAPS * sizeof(int16_t));
+    CHECK(le_beamformer_init(&bf, LE_BEAM_ALL_MIC_MASK,
+                             LE_BEAM_DEFAULT_BEAMS) == 0);
+    CHECK(le_beamformer_init(&tight, LE_BEAM_ALL_MIC_MASK,
+                             LE_BEAM_DEFAULT_BEAMS) == 0);
+    CHECK(le_beamformer_antibeam_load(&bf, &ab_table[0][0], AB_TAPS,
+                                      AB_STRIDE, LE_VOICE_LOGICAL_CHANNELS,
+                                      1) == 0);
+    CHECK(le_beamformer_antibeam_load(&tight, packed, AB_TAPS, AB_TAPS,
+                                      LE_VOICE_LOGICAL_CHANNELS, 1) == 0);
+    CHECK(!memcmp(bf.ab_re, tight.ab_re, sizeof(bf.ab_re)));
+    CHECK(!memcmp(bf.ab_im, tight.ab_im, sizeof(bf.ab_im)));
+    /* A stride shorter than the taps, or no taps, is refused. */
+    CHECK(le_beamformer_antibeam_load(&bf, packed, AB_TAPS, AB_TAPS - 1,
+                                      LE_VOICE_LOGICAL_CHANNELS, 1) < 0);
+    CHECK(le_beamformer_antibeam_load(&bf, packed, 0, AB_TAPS,
+                                      LE_VOICE_LOGICAL_CHANNELS, 1) < 0);
+    CHECK(le_mic_mix_parse("antibeam") == LE_MIC_MIX_ANTIBEAM);
+    CHECK(!strcmp(le_mic_mix_name(LE_MIC_MIX_ANTIBEAM), "antibeam"));
+}
+
 int main(void)
 {
+    test_antibeam_stride();
+    test_antibeam_projection_null();
     test_parse();
     test_mix_modes();
     test_on_axis_unity_and_selection();

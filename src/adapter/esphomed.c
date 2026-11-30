@@ -16,6 +16,9 @@
 #include "../timezone.h"
 #include "adapter.h"
 #include "esphome_ble_proxy.h"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -122,6 +125,10 @@ struct state {
  int noise_suppression;struct le_voice_ns ns;
  char conversation[128],tts_url[1024],next_url[1024],result[24];int continue_turn,run_end,early_tts,playing,announcement,pipeline,tts_done,timer_pending;
  time_t result_time;struct esp_playback playback;int mdns_fd;
+ /* Voice-turn duck hold (#550): duck.hold/duck.volume beside the system bus; held: the hold file is ours; refresh: next re-touch (ms). */
+ char duck_hold_path[256],duck_volume_path[256];int duck_held,server_heard;uint64_t duck_refresh;
+ /* Owner tuning read at start from /data/libreecho/config (#551): STT pre-roll before the wake point (esphome-preroll-ms, default 200 ms) and the STT AGC RMS target (esphome-stt-agc, 0 = off, the default). */
+ unsigned preroll_samples;int tuning_loaded;float stt_agc_target;
  char process_start[32],boot_id[64],listener_inode[32];unsigned listener_port;
  /* set_ring (#397): when its ledd overlay ends; 0 when none is running. */
  uint64_t action_ring_end;
@@ -169,7 +176,7 @@ static int send_msg(struct client *c,unsigned type,const void *p,size_t n){unsig
 }
 static int send_writer(struct client *c,unsigned t,struct ep_writer *w){return w->error?-1:send_msg(c,t,w->data,w->length);}
 static void status_write(void){char b[512],tmp[512];int connected=0,fd,n;for(unsigned i=0;i<CLIENTS;i++)if(S.clients[i].fd>=0&&S.clients[i].hello)connected=1;
- n=snprintf(b,sizeof b,"{\"pid\":%ld,\"start_time\":\"%s\",\"boot_id\":\"%s\",\"listener_inode\":\"%s\",\"port\":%u,\"ready\":%s,\"connected\":%s,\"in_progress\":%s,\"server_wake\":%s,\"server_wake_streaming\":%s,\"last_result\":\"%s\",\"last_result_time\":%lld}\n",(long)getpid(),S.process_start,S.boot_id,S.listener_inode,S.listener_port,S.ready?"true":"false",connected?"true":"false",S.turn?"true":"false",S.server_wake?"true":"false",S.server_turn&&S.turn==2?"true":"false",S.result,(long long)S.result_time);
+ n=snprintf(b,sizeof b,"{\"pid\":%ld,\"start_time\":\"%s\",\"boot_id\":\"%s\",\"listener_inode\":\"%s\",\"port\":%u,\"ready\":%s,\"connected\":%s,\"in_progress\":%s,\"turn\":%d,\"server_wake\":%s,\"server_wake_streaming\":%s,\"last_result\":\"%s\",\"last_result_time\":%lld}\n",(long)getpid(),S.process_start,S.boot_id,S.listener_inode,S.listener_port,S.ready?"true":"false",connected?"true":"false",S.turn?"true":"false",S.turn,S.server_wake?"true":"false",S.server_turn&&S.turn==2?"true":"false",S.result,(long long)S.result_time);
  if(n<0||(size_t)n>=sizeof b||snprintf(tmp,sizeof tmp,"%s.tmp",S.status_path)>=(int)sizeof tmp)return;
  fd=open(tmp,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);if(fd<0)return;if(write(fd,b,(size_t)n)==n){close(fd);if(rename(tmp,S.status_path))unlink(tmp);}else{close(fd);unlink(tmp);}
 }
@@ -312,10 +319,47 @@ static void all_states(void){for(unsigned i=0;i<CLIENTS;i++)if(S.clients[i].fd>=
 #endif
 static int dnd_on(void){char t[8];ssize_t n;int fd=open(LE_DND_PATH,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(fd<0)return 0;n=read(fd,t,sizeof t-1);close(fd);if(n<=0)return 0;t[n]=0;return !strcmp(t,"on\n")||!strcmp(t,"on");}
 static int announce_done(int success){unsigned char b[4];struct ep_writer w={b,sizeof b,0,0};ep_uint(&w,1,(unsigned)success);return S.owner>=0?send_writer(&S.clients[S.owner],120,&w):-1;}
-static void capture_end(void){if(S.turn==2&&S.owner>=0){unsigned char b[4];struct ep_writer w={b,sizeof b,0,0};ep_uint(&w,2,1);(void)send_writer(&S.clients[S.owner],106,&w);}if(S.turn==1||S.turn==2){S.turn=3;event_send(ACTIVITY_VOICE_KEY,"thinking");}profile("thinking");}
+static void capture_end(void){if(S.turn==2&&S.owner>=0){unsigned char b[4];struct ep_writer w={b,sizeof b,0,0};ep_uint(&w,2,1);(void)send_writer(&S.clients[S.owner],106,&w);}if(S.turn==1||S.turn==2){S.turn=3;event_send(ACTIVITY_VOICE_KEY,"thinking");status_write();}profile("thinking");}
 /* Playback ends through turn_clear or the tick; report it once, when S.playing drops. */
 static void playback_stopped(void){if(!S.playing)return;S.playing=0;event_send(ACTIVITY_PLAYBACK_KEY,"stopped");}
-static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;if(notify)(void)announce_done(0);playback_stopped();esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
+/* Wake-word ducking (#550): from wake until the reply has played (turn 1-3,
+ * then while playback runs) the audio engine keeps media ducked if duck.hold
+ * beside the system bus is fresh, so music does not swell back between the
+ * chime, the listening window, the thinking pause and the reply.  A server
+ * wake stream (turn 1-2 while HA listens for its own wake word) only counts
+ * once HA reports the wake word or STT start (server_heard).  Nothing is
+ * written to the bus itself: other writers (chimes, replies) share it.  The hold follows the owner's
+ * custom duck level: it is only taken while audiod publishes duck.volume, so
+ * "Custom media duck level" off (the default) keeps today's behaviour.  The
+ * file is re-touched about once a second; the engine ignores a hold older
+ * than 3 s, so a crash cannot leave music ducked, and it is removed when
+ * playback stops, at turn end, startup and exit. */
+static void duck_release(void){if(S.duck_held&&S.duck_hold_path[0])(void)unlink(S.duck_hold_path);S.duck_held=0;S.duck_refresh=0;}
+static int duck_custom(void){struct stat st;return S.duck_volume_path[0]&&!lstat(S.duck_volume_path,&st)&&S_ISREG(st.st_mode);}
+static void duck_hold_tick(void){
+ if(!((S.turn>=1&&S.turn<=3&&(!S.server_turn||S.server_heard))||S.playing)){if(S.duck_held)duck_release();S.duck_refresh=0;return;}
+ if(S.duck_refresh&&S.now<S.duck_refresh)return;
+ S.duck_refresh=S.now+1000;
+ if(!S.duck_hold_path[0]||!duck_custom()){if(S.duck_held)duck_release();S.duck_refresh=S.now+1000;return;}
+ int fd=open(S.duck_hold_path,O_WRONLY|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0640);
+ if(fd<0){S.duck_held=0;return;}
+ if(futimens(fd,NULL)){close(fd);(void)unlink(S.duck_hold_path);S.duck_held=0;return;}
+ close(fd);S.duck_held=1;
+}
+/* One owner tuning value from /data/libreecho/config/<name>: a plain decimal
+ * in [0,max]; missing or malformed keeps the default. */
+#ifndef LE_ESPHOME_TUNING_DIR
+#define LE_ESPHOME_TUNING_DIR "/data/libreecho/config"
+#endif
+static unsigned long tuning_value(const char *name,unsigned long fallback,unsigned long max){char path[256],t[24],*end;ssize_t n;int fd;unsigned long v;
+ if(snprintf(path,sizeof path,"%s/%s",LE_ESPHOME_TUNING_DIR,name)>=(int)sizeof path||(fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW))<0)return fallback;
+ n=read(fd,t,sizeof t-1);close(fd);if(n<=0)return fallback;t[n]=0;if(t[n-1]=='\n')t[n-1]=0;if(!t[0]||!isdigit((unsigned char)t[0]))return fallback;errno=0;v=strtoul(t,&end,10);return errno||*end||v>max?fallback:v;}
+static void tuning_load(void){unsigned long pre=tuning_value("esphome-preroll-ms",200,1000),agc=tuning_value("esphome-stt-agc",0,20000);S.preroll_samples=(unsigned)pre*16U;S.stt_agc_target=(float)agc;S.tuning_loaded=1;
+ if(pre!=200||agc)fprintf(stderr,"esphomed: owner tuning: pre-roll %lu ms, STT AGC %s\n",pre,agc?"on":"off");}
+/* Derive the hold and level paths from the system bus directory. */
+static void duck_paths(void){const char *slash=strrchr(S.bus_path,'/');int dir=slash?(int)(slash-S.bus_path):0;S.duck_hold_path[0]=S.duck_volume_path[0]=0;
+ if(!slash||dir>200)return;snprintf(S.duck_hold_path,sizeof S.duck_hold_path,"%.*s/duck.hold",dir,S.bus_path);snprintf(S.duck_volume_path,sizeof S.duck_volume_path,"%.*s/duck.volume",dir,S.bus_path);}
+static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;duck_release();if(notify)(void)announce_done(0);playback_stopped();esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=S.server_heard=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
  /* A server-wake stream ends by timeout or HA error; retry after a second so a rejected run cannot spin. */
  if(server)S.server_retry=S.now+1000;
  /* One voice event per opened turn (wake, announcement or continued turn). */
@@ -346,7 +390,8 @@ static int voice_start(uint64_t sample,int continued){unsigned char b[256];struc
     already detected here, so HA must start at STT -- with no HA wake engine the
     run otherwise fails instantly with wake-engine-missing. */
  ep_uint(&w,3,1);voice_audio_settings(&w);if(!continued)ep_string(&w,5,"Alexa");if(send_writer(&S.clients[S.owner],90,&w))return -1;
- S.capture_next=sample>3200?sample-3200:0;if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");profile("listening");status_write();return 0;
+ {uint64_t pre=S.tuning_loaded?S.preroll_samples:3200;
+ S.capture_next=sample>pre?sample-pre:0;}if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");profile("listening");status_write();return 0;
 }
 /* Server-side wake (esphome_server_wake, off by default): open an ESPHome run with
  * USE_VAD|USE_WAKE_WORD and no phrase, then stream the mic continuously so Home
@@ -492,7 +537,7 @@ static void voice_event(const void *p,size_t n){unsigned event=(unsigned)ep_get_
  if(event_data(p,n,"url",v,sizeof v)<0){cancel_turn("bad_event");return;}if(v[0])snprintf(S.tts_url,sizeof S.tts_url,"%s",v);
  /* Speech text (#398): STT_END carries the transcript, TTS_START the reply text. Published only with the owner setting. */
  if(S.speech_text&&(event==4||event==7)){char t[TEXT_VALUE_MAX];if(event_data(p,n,"text",t,sizeof t)>0)text_set(event==4?TEXT_TRANSCRIPT_KEY:TEXT_REPLY_KEY,t);}
- if(event==0){cancel_turn("ha_error");return;}if(event==12)capture_end();
+ if(event==0){cancel_turn("ha_error");return;}if(event==12)capture_end();if(event==3||event==10)S.server_heard=1;
  if(event==6){if(event_data(p,n,"conversation_id",S.conversation,sizeof S.conversation)<0){cancel_turn("bad_event");return;}if(event_data(p,n,"continue_conversation",v,sizeof v)<0){cancel_turn("bad_event");return;}S.continue_turn=!strcmp(v,"1");}
  if(event==100){if(event_data(p,n,"tts_start_streaming",v,sizeof v)<0){cancel_turn("bad_event");return;}S.early_tts=!strcmp(v,"1");}
  if((event==100&&S.early_tts)||event==8){capture_end();if(!S.playing&&!S.tts_done&&S.tts_url[0]){event_send(ACTIVITY_VOICE_KEY,"replying");if(playback_start(S.tts_url)<0){(void)announce_done(0);cancel_turn("playback_error");return;}}}
@@ -553,7 +598,7 @@ static int dispatch(unsigned idx,unsigned type,const unsigned char *p,size_t n){
  case 89:if(!ep_get_uint(p,n,1,0)){if(S.owner==(int)idx){cancel_turn("unsubscribed");S.owner=-1;timer_owner_end();}return 0;}if(S.owner>=0&&S.owner!=(int)idx)return -1;
  /* Pinned client API_AUDIO subscription flag is 1<<2 (4), not 1. */
  if(!(ep_get_uint(p,n,2,0)&4))return -1;S.owner=(int)idx;return 0;
- case 91:if(S.owner!=(int)idx||S.turn!=1)return 0;if(ep_get_uint(p,n,2,0)||ep_get_uint(p,n,1,0)){cancel_turn("ha_rejected");return 0;}S.turn=2;if(S.server_turn)status_write();return 0;
+ case 91:if(S.owner!=(int)idx||S.turn!=1)return 0;if(ep_get_uint(p,n,2,0)||ep_get_uint(p,n,1,0)){cancel_turn("ha_rejected");return 0;}S.turn=2;status_write();return 0;
  case 92:if(S.owner==(int)idx)voice_event(p,n);return 0;
  case 119:if(S.owner!=(int)idx)return -1;if(S.turn){(void)announce_done(0);return 0;}
  if(dnd_on()){(void)announce_done(1);return 0;}
@@ -630,9 +675,32 @@ static void stream_tick(struct io *j,int audio){if(j->fd<0)return;
  size_t want=need-S.mic_n;if(j->rx_n){size_t z=j->rx_n<want?j->rx_n:want;memcpy(S.mic_rx+S.mic_n,j->rx,z);S.mic_n+=z;memmove(j->rx,j->rx+z,j->rx_n-z);j->rx_n-=z;continue;}
  ssize_t n=recv(j->fd,S.mic_rx+S.mic_n,want,MSG_DONTWAIT);if(n>0){S.mic_n+=(size_t)n;continue;}if(!n||(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR))stream_loss(j);break;}
 }
+/* STT gain: applied when frames leave the ring for Home Assistant, so it
+ * covers the whole captured turn -- including audio recorded before the
+ * wake event arrived.  S.stt_agc_target is the RMS target (0 = off, the
+ * default; set by the owner in esphome-stt-agc). */
+static float stt_agc_gain=1.0f;
+static void capture_agc(int16_t *f,unsigned n){const float stt_agc_target=S.stt_agc_target;if(stt_agc_target<=0)return;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+ double s2;{int32x4_t vacc=vdupq_n_s32(0);unsigned k;for(k=0;k+8<=n;k+=8){int16x8_t q=vld1q_s16(f+k);vacc=vmlal_s16(vacc,vget_low_s16(q),vget_low_s16(q));vacc=vmlal_s16(vacc,vget_high_s16(q),vget_high_s16(q));}int32x2_t pair=vadd_s32(vget_low_s32(vacc),vget_high_s32(vacc));s2=(double)(int64_t)vget_lane_s32(pair,0)+(double)vget_lane_s32(pair,1);for(;k<n;k++)s2+=(double)f[k]*f[k];}
+#else
+ double s2=0;for(unsigned k=0;k<n;k++)s2+=(double)f[k]*f[k];
+#endif
+ float desired=stt_agc_target/((float)sqrt(s2/(double)n)+1.0f);if(desired>8.0f)desired=8.0f;if(desired<0.25f)desired=0.25f;
+ float g0=stt_agc_gain;stt_agc_gain+=(desired-g0)*(desired>g0?0.35f:0.3f);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+ /* Per-sample gain as Q11 ramp (8.0 = 16384 fits int16); vqrshrn_n_s32
+  * gives rounding + saturation for free. */
+ {int16_t gq[320];float32x4_t base=vdupq_n_f32(g0*2048.0f+0.5f);float32x4_t st=vdupq_n_f32((stt_agc_gain-g0)*2048.0f/(float)n);float32x4_t iota={0.f,1.f,2.f,3.f};unsigned k;
+  for(k=0;k<n;k+=4){float32x4_t gi=vmlaq_f32(base,st,vaddq_f32(iota,vdupq_n_f32((float)k)));int32x4_t iq=vcvtq_s32_f32(gi);vst1_s16(gq+k,vmovn_s32(iq));}
+  for(k=0;k+8<=n;k+=8){int16x8_t x=vld1q_s16(f+k);int16x8_t g=vld1q_s16(gq+k);int32x4_t lo=vmull_s16(vget_low_s16(x),vget_low_s16(g));int32x4_t hi=vmull_s16(vget_high_s16(x),vget_high_s16(g));int16x8_t r=vcombine_s16(vqrshrn_n_s32(lo,11),vqrshrn_n_s32(hi,11));vst1q_s16(f+k,r);}}
+#else
+ for(unsigned k=0;k<n;k++){float g=g0+(stt_agc_gain-g0)*(float)k/(float)n;double v=f[k]*(double)g;if(v>32767.0)v=32767.0;else if(v<-32768.0)v=-32768.0;f[k]=(int16_t)v;}
+#endif
+}
 static void capture_tick(void){if(S.turn!=2||S.owner<0)return;if(mic_muted()){stop_capture("muted");return;}if(S.capture_next<S.ring_first){cancel_turn("capture_overrun");return;}
  /* 20 ms PCM frames, at most four per tick, retaining indexed 200 ms preroll. */
- for(unsigned i=0;i<4&&S.ring_end-S.capture_next>=320;i++){unsigned char pcm[640],b[660];struct ep_writer w={b,sizeof b,0,0};for(unsigned k=0;k<320;k++){uint16_t v=(uint16_t)S.ring[(S.capture_next+k)%RING_SAMPLES];pcm[2*k]=(unsigned char)v;pcm[2*k+1]=(unsigned char)(v>>8);}ep_bytes(&w,1,pcm,sizeof pcm);
+ for(unsigned i=0;i<4&&S.ring_end-S.capture_next>=320;i++){unsigned char pcm[640],b[660];struct ep_writer w={b,sizeof b,0,0};int16_t f[320];for(unsigned k=0;k<320;k++)f[k]=S.ring[(S.capture_next+k)%RING_SAMPLES];capture_agc(f,320);for(unsigned k=0;k<320;k++){uint16_t v=(uint16_t)f[k];pcm[2*k]=(unsigned char)v;pcm[2*k+1]=(unsigned char)(v>>8);}ep_bytes(&w,1,pcm,sizeof pcm);
  if(send_writer(&S.clients[S.owner],106,&w)){cancel_turn("backpressure");return;}S.capture_next+=320;}
 }
 static void ble_job_done(struct io *j,int rc){int ok=0;if(rc>0&&j->kind==LE_BLE_JOB_POLL){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);if(ok){unsigned char out[2048];size_t m=le_ble_proxy_poll_result(&B,j->rx,j->rx_n,out,sizeof out);if(m&&B.owner>=0)(void)send_msg(&S.clients[B.owner],LE_BLE_PROXY_MSG_RAW_ADVS,out,m);}}io_close(j);}
@@ -714,6 +782,9 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
  else if(!strcmp(argv[i],"--name")){if(strlen(v)>=sizeof S.name)return 2;snprintf(S.name,sizeof S.name,"%s",v);}else if(!strcmp(argv[i],"--mac")){if(normalize_mac(v,S.mac))return 2;}
  else if(!strcmp(argv[i],"--turn-timeout-ms")){char *end;unsigned long p=strtoul(v,&end,10);if(*end||p<100||p>120000)return 2;S.turn_limit=p;}else return 2;i++;}
  if(le_voice_ns_init(&S.ns,LE_VOICE_NS_DEFAULT_ATTENUATION_DB))return 1;
+ /* A hold left by a crashed predecessor goes at once (the engine also ages it out). */
+ duck_paths();if(S.duck_hold_path[0])(void)unlink(S.duck_hold_path);
+ tuning_load();
  if(load_configuration()){fprintf(stderr,"esphomed: invalid config or missing stable MAC\n");return 1;}
  /* Explicit diagnostics never overrides a provisioned key. */
  memset(&a,0,sizeof a);a.sin_family=AF_INET;a.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,bind_addr,&a.sin_addr)!=1)return 2;
@@ -739,6 +810,7 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
  jobs_tick();ble_tick();led_tick();action_ring_tick();level_tick();if(S.now>=S.wake_retry){if(S.wake.fd<0)(void)io_open(&S.wake,S.wake_path,"subscribe","{}",0);if(S.mic.fd<0)(void)io_open(&S.mic,S.wake_path,"stream_audio","{}",0);S.wake_retry=S.now+1000;}
  stream_tick(&S.mic,1);stream_tick(&S.wake,0);control_tick();capture_tick();
  if(!S.turn&&S.owner>=0)(void)server_listen_start();
+ duck_hold_tick();
  if(S.turn&&S.now>S.turn_deadline)cancel_turn("timeout");
  /* next_url is set only while a preannounce plays: the announcement follows whether the chime finished or failed. */
  if(S.playing){int rc=esp_playback_tick(&S.playback,S.now);if(rc){playback_stopped();if(S.next_url[0]){char next[1024];snprintf(next,sizeof next,"%s",S.next_url);S.next_url[0]=0;if(playback_start(next)<0)turn_clear("playback_error",1);}else if(rc<0)turn_clear("playback_error",1);else completed();}}
@@ -748,7 +820,7 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
  mdns_tick(port);
  }
  S.ready=0;for(unsigned i=0;i<CLIENTS;i++)client_close(i);
- close(listener);if(S.button_fd>=0){close(S.button_fd);unlink(S.button_path);S.button_fd=-1;}io_close(&S.wake);io_close(&S.mic);esp_playback_close(&S.playback);if(S.mdns_fd>=0)close(S.mdns_fd);if(S.control_fd>=0){close(S.control_fd);(void)unlink(S.control_path);}
+ close(listener);if(S.button_fd>=0){close(S.button_fd);unlink(S.button_path);S.button_fd=-1;}io_close(&S.wake);io_close(&S.mic);esp_playback_close(&S.playback);duck_release();if(S.mdns_fd>=0)close(S.mdns_fd);if(S.control_fd>=0){close(S.control_fd);(void)unlink(S.control_path);}
  /* No new owners/events during shutdown. Retire unsent jobs, settle sent
   * ones, then clear via the reserved slot. Adapter outage must not hang exit;
   * the next startup keeps its cleanup fence until it receives an ACK. */

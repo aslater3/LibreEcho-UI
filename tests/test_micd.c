@@ -170,8 +170,13 @@ int main(void)
     CHECK(child >= 0);
     if (child == 0) {
         /* A stale boot-time gain must not win over the saved one. */
+        /* Owner tuning, IR and model lookups stay inside the test
+         * directory, none of which holds anything: every #551 stage is off. */
         if (setenv("LE_MIC_CAPTURE_GAIN", "65", 1) ||
-            setenv("LE_MIC_CONFIG", config_path, 1))
+            setenv("LE_MIC_CONFIG", config_path, 1) ||
+            setenv("LE_MIC_TUNING_DIR", directory, 1) ||
+            setenv("LE_MIC_IR_DIR", directory, 1) ||
+            setenv("LE_MIC_MODEL_DIR", directory, 1))
             _exit(127);
         execl("./build/libreecho-micd", "libreecho-micd",
               "--foreground", "--socket", socket_path,
@@ -217,6 +222,20 @@ int main(void)
     CHECK(strstr(response, "\"wake_word\":false") != NULL);
     CHECK(strstr(response, "\"microphone_mix\":\"beamformer\"") != NULL);
     CHECK(strstr(response, "\"microphone_lane\":-1") != NULL);
+    /* #551 defaults: no IR taps, no FIR, no post stage, 80 Hz high-pass. */
+    CHECK(strstr(response, "\"antibeam_available\":false") != NULL);
+    CHECK(strstr(response, "\"highpass_hz\":80") != NULL);
+    CHECK(strstr(response,
+                 "\"aec\":false,\"echo_fir\":false,\"post_aec\":false")
+          != NULL);
+    le_adapter_close(adapter);
+    adapter = le_adapter_connect(socket_path, 250);
+    CHECK(adapter != NULL);
+    CHECK(le_adapter_call(adapter, "set_mix", "{\"mode\":\"antibeam\"}",
+                          response, sizeof(response)) ==
+          LE_ADAPTER_ERR_REJECTED);
+    CHECK(strstr(response, "anti-beam needs the measured IR") != NULL);
+    puts("micd: antibeam is refused without IR taps; #551 stages default off");
     le_adapter_close(adapter);
     adapter = le_adapter_connect(socket_path, 250);
     CHECK(adapter != NULL);
@@ -380,6 +399,8 @@ int main(void)
         char sink[4096];
         double doa = -1.0;
         int running_seen = 0;
+        long total = 0, header_bytes = -1;
+        ssize_t got;
         FILE *file;
 
         CHECK(write_directional_capture(beam_capture_path) == 0);
@@ -415,8 +436,16 @@ int main(void)
 
             /* Drain the mono audio so the worker never blocks on us. */
             while (poll(&descriptor, 1, 5) > 0 &&
-                   read(stream_fd, sink, sizeof(sink)) > 0)
-                ;
+                   (got = read(stream_fd, sink, sizeof(sink))) > 0) {
+                if (header_bytes < 0) {
+                    char *newline = memchr(sink, '\n', (size_t)got);
+
+                    CHECK(newline != NULL);
+                    if (newline)
+                        header_bytes = total + (newline - sink) + 1;
+                }
+                total += got;
+            }
             adapter = le_adapter_connect(socket_path, 250);
             CHECK(adapter != NULL);
             CHECK(le_adapter_call(adapter, "beams", "{}", response,
@@ -441,6 +470,21 @@ int main(void)
             fprintf(stderr, "micd: beams reported %.1f deg for a source at "
                     "%.0f deg: %s\n", doa, BEAM_TEST_AZIMUTH, response);
         CHECK(azimuth_error(doa, BEAM_TEST_AZIMUTH) <= 20.0);
+        {
+            /* Every captured frame comes out exactly once, the first
+             * capture period included (#551 review). */
+            struct pollfd descriptor = {stream_fd, POLLIN, 0};
+
+            while (poll(&descriptor, 1, 5000) > 0 &&
+                   (got = read(stream_fd, sink, sizeof(sink))) > 0)
+                total += got;
+            CHECK(header_bytes > 0);
+            if (total - header_bytes != 16000L * BEAM_TEST_SECONDS * 2)
+                fprintf(stderr, "micd: mono stream carried %ld bytes for "
+                        "%ld frames\n", total - header_bytes,
+                        16000L * BEAM_TEST_SECONDS);
+            CHECK(total - header_bytes == 16000L * BEAM_TEST_SECONDS * 2);
+        }
         close(stream_fd);
         stream_fd = -1;
         for (i = 0; i < 250; ++i) {

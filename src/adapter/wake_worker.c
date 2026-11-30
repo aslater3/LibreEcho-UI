@@ -15,6 +15,16 @@
 
 #define WAKE_BLOCK_SAMPLES 1280U
 #define WAKE_QUEUE_BLOCKS 8U
+/*
+ * VAD gating: while the energy VAD stays quiet the engine is not fed at
+ * all -- a wake score on a silent feature window cannot pass the accept
+ * threshold anyway. Incoming PCM still lands in this replay ring; when the
+ * VAD goes active the ring is replayed through the engine (scores
+ * discarded) so mel/embedding history is rebuilt before the first live
+ * block, then normal streaming resumes. 20 x 80 ms covers the model's
+ * 16-frame feature window with margin.
+ */
+#define WAKE_GATE_RING_BLOCKS 20U
 #define WAKE_MODEL_DIRECTORY_BYTES 1024U
 #define WAKE_MAX_WORDS 2U
 #define WAKE_RELOAD_SECONDS 5
@@ -39,6 +49,8 @@
  * accept threshold is untouched and still does the real gating.
  */
 #define WAKE_SUPPORT_THRESHOLD 0.20f
+/* Default re-trigger lockout: 1.75 s at 16 kHz.  The owner may lengthen it
+ * (le_wake_worker_set_options, persisted by waked as wake-lockout-ms). */
 #define WAKE_LOCKOUT_SAMPLES 28000ULL
 #define WAKE_HISTORY_BLOCKS 16U
 
@@ -99,6 +111,12 @@ struct wake_worker_impl {
     size_t accumulated;
     struct le_wake_observation accumulated_observation;
 
+    /* Off by default; le_wake_worker_set_options turns it on. */
+    int vad_gate;
+    unsigned long long lockout_samples;
+    int16_t gate_ring[WAKE_GATE_RING_BLOCKS][WAKE_BLOCK_SAMPLES];
+    unsigned int gate_ring_write;
+    unsigned int gate_ring_count;
     struct le_wake_worker_metrics metrics;
     float accept_threshold;
     le_wake_event_callback callback;
@@ -253,7 +271,7 @@ static void decode_word(struct wake_worker_impl *worker,
         size_t count;
 
         decoder->near_miss_lockout_until_sample =
-            decoder->observations[peak].detection_sample + WAKE_LOCKOUT_SAMPLES;
+            decoder->observations[peak].detection_sample + worker->lockout_samples;
         ++worker->metrics.near_misses;
         miss.detection_sample = decoder->observations[peak].detection_sample;
         miss.score = decoder->scores[peak];
@@ -273,7 +291,7 @@ static void decode_word(struct wake_worker_impl *worker,
     ++worker->metrics.events;
     decoder->lockout_until_sample =
         decoder->observations[peak].detection_sample +
-        WAKE_LOCKOUT_SAMPLES;
+        worker->lockout_samples;
     if (worker->callback) {
         struct le_wake_event event = {
             decoder->observations[peak].detection_sample,
@@ -315,6 +333,7 @@ static void *wake_thread(void *opaque)
         float scores[WAKE_MAX_WORDS] = {0.0f, 0.0f};
         int new_score = 0;
         unsigned int inference_us;
+        int vad_gate;
 
         pthread_mutex_lock(&worker->mutex);
         while ((worker->queued == 0 || worker->inference_failed) &&
@@ -363,7 +382,38 @@ static void *wake_thread(void *opaque)
         worker->read_position =
             (worker->read_position + 1U) % WAKE_QUEUE_BLOCKS;
         --worker->queued;
+        vad_gate = worker->vad_gate;
         pthread_mutex_unlock(&worker->mutex);
+
+        if (!vad_gate)
+            worker->gate_ring_count = 0;
+        if (vad_gate && !block.observation.vad_active) {
+            memcpy(worker->gate_ring[worker->gate_ring_write],
+                   block.samples, sizeof(block.samples));
+            worker->gate_ring_write =
+                (worker->gate_ring_write + 1U) % WAKE_GATE_RING_BLOCKS;
+            if (worker->gate_ring_count < WAKE_GATE_RING_BLOCKS)
+                ++worker->gate_ring_count;
+            continue;
+        }
+        if (vad_gate && worker->gate_ring_count) {
+            /* VAD went active: rebuild engine history from the ring,
+             * discarding the scores produced for stale audio. */
+            unsigned int i;
+            unsigned int start =
+                (worker->gate_ring_write + WAKE_GATE_RING_BLOCKS -
+                 worker->gate_ring_count) % WAKE_GATE_RING_BLOCKS;
+            float sd[WAKE_MAX_WORDS];
+            int new_score_discard = 0;
+
+            for (i = 0; i < worker->gate_ring_count; ++i)
+                le_wake_engine_feed_words(
+                    worker->engine,
+                    worker->gate_ring[(start + i) % WAKE_GATE_RING_BLOCKS],
+                    WAKE_BLOCK_SAMPLES,
+                    sd, WAKE_MAX_WORDS, &new_score_discard);
+            worker->gate_ring_count = 0;
+        }
 
         if (le_wake_engine_feed_words(
                 worker->engine, block.samples, WAKE_BLOCK_SAMPLES,
@@ -445,6 +495,8 @@ int le_wake_worker_start_words(struct le_wake_worker *worker,
         impl->has_second = 1;
     }
     impl->threads = threads;
+    impl->vad_gate = 0;
+    impl->lockout_samples = WAKE_LOCKOUT_SAMPLES;
     impl->accept_threshold = accept_threshold;
     impl->callback = callback;
     impl->callback_opaque = callback_opaque;
@@ -552,6 +604,22 @@ int le_wake_worker_set_near_miss(
     impl->near_miss_floor = floor;
     impl->near_miss_callback = floor > 0.0f ? callback : NULL;
     impl->near_miss_opaque = callback_opaque;
+    pthread_mutex_unlock(&impl->mutex);
+    return 0;
+}
+
+int le_wake_worker_set_options(struct le_wake_worker *worker, int vad_gate,
+                               unsigned int lockout_ms)
+{
+    struct wake_worker_impl *impl;
+
+    if (!worker || !worker->implementation ||
+        lockout_ms < LE_WAKE_LOCKOUT_MIN_MS || lockout_ms > LE_WAKE_LOCKOUT_MAX_MS)
+        return -1;
+    impl = worker->implementation;
+    pthread_mutex_lock(&impl->mutex);
+    impl->vad_gate = vad_gate != 0;
+    impl->lockout_samples = (unsigned long long)lockout_ms * 16ULL;
     pthread_mutex_unlock(&impl->mutex);
     return 0;
 }

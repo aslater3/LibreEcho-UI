@@ -132,6 +132,38 @@ reads the saved value from the web configuration named by `LE_MIC_CONFIG`.
 Average and single output are not delayed by the 16 ms beamformer latency, so
 a switch causes a one-time step of about 16 ms in the stream.
 
+### Speaker-echo stages (experimental, off by default)
+
+LibreEcho-UI #551 adds three optional stages that use a measured speaker to
+microphone impulse response (IR). None of them runs unless the owner turns it
+on, and each is a one-line file in `/data/libreecho/config/`, read when a
+stream starts (like waked's `aec-reference`):
+
+| File | Value | Effect |
+|---|---|---|
+| `mic-echo-fir` | `1` | Subtract the reference lane through the IR from every array microphone ahead of the beamformer, and feed all seven microphones to the beams. |
+| `mic-post-aec` | `1` | A Speex residual-echo stage on the mono stream during voice turns. Only in builds linked with SpeexDSP (host builds with `SPEEX_PREFIX`, ARM builds with `ARM_SPEEX_PREFIX`); the image build does not link it yet, so there it reports `post_aec:false`. |
+| `mic-highpass-hz` | `20`-`400` | The voice high-pass corner; the default stays 80 Hz. |
+
+The fourth mix mode, `antibeam`, projects the measured speaker path out of
+the microphone spectrum while the reference lane carries playback and no
+voice turn runs. It is selectable only while IR taps load
+(`pipeline.antibeam_available`); `set_mix` rejects it otherwise.
+
+IR taps are looked up in this order: `LE_MIC_IR_FILE`, a per-device
+`/data/libreecho/echo-ir.bin`, then `<ir dir>/<ir_file>` from the model
+profile and `<ir dir>/<device_type_id>.bin` (`/usr/local/share/libreecho/ir`).
+A file must hold exactly seven channels of 1-512 little-endian int16 taps,
+channel-major; anything else is rejected, never truncated. The model profile
+`/usr/local/share/libreecho/models/<device_type_id>.json` names the IR file,
+the speaker reference lane (`capture.ref_lane`, default 7), optional
+microphone positions (`mic_x_um`/`mic_y_um`) and an optional
+`beam_mics_default` list. The repository ships one radar IR and profile under
+`data/`; the image build does not stage them yet.
+
+These stages are unmeasured on hardware: there are no echo-reduction, wake
+rate or CPU figures for them yet.
+
 ### External microphones
 
 Only the on-board array is selectable. A USB audio input is not possible on

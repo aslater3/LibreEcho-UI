@@ -360,10 +360,16 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -lm -o build/test-micd
 ./build/test-micd
+# micd's #551 echo-path code (FIR, IR validation, model profile, switches).
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_micd_dsp.c src/adapter/voice_dsp.c \
+    src/adapter/mic_beamformer.c src/adapter/adapter_server.c src/json.c \
+    src/log.c -lm -o build/test-micd-dsp
+./build/test-micd-dsp
 sh tests/test_waked_init_model.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_voice_dsp.c src/adapter/voice_dsp.c \
-    -o build/test-voice-dsp
+    -lm -o build/test-voice-dsp
 ./build/test-voice-dsp
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_mic_beamformer.c \
