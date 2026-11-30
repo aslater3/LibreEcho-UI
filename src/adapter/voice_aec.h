@@ -6,7 +6,7 @@
 
 #define LE_VOICE_AEC_RATE 16000
 #define LE_VOICE_AEC_FRAME_SAMPLES 160
-#define LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES 6400
+#define LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES 3200
 
 struct le_voice_aec {
     void *echo_state;
@@ -48,10 +48,6 @@ void le_voice_aec_process(struct le_voice_aec *aec,
                           const int16_t *reference,
                           int16_t *output);
 void le_voice_aec_destroy(struct le_voice_aec *aec);
-
-/* Re-read the live config file (LE_AEC_CONF) and re-apply changed settings.
- * Called periodically by the capture loop; ~1 s granularity. */
-void le_voice_aec_poll(struct le_voice_aec *aec);
 
 #ifdef __cplusplus
 }

@@ -3,6 +3,13 @@
 #include "log.h"
 #include "mic_beamformer.h"
 #include "voice_aec.h"
+/* The Speex post stage is linked only when the build has SpeexDSP
+ * (Makefile MICD_SPEEX_PREFIX); otherwise mic-post-aec has no effect. */
+#ifdef LE_MIC_POST_AEC
+#define MIC_POST_AEC_BUILT 1
+#else
+#define MIC_POST_AEC_BUILT 0
+#endif
 #include "voice_dsp.h"
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -351,7 +358,6 @@ static int write_all(int fd, const void *buffer, size_t size)
     return 0;
 }
 
-
 static int read_request_line(int fd, char *buffer, size_t size)
 {
     size_t used = 0;
@@ -678,43 +684,94 @@ static void mic_model_load(const char *dt_idme_dir, struct mic_model *model)
 }
 
 /*
- * Microphones fed to the fixed beams.  The default is the stock speech set
- * (lanes 0, 1, 3 and 4); LE_MIC_BEAM_MICS="all" or a list such as "0,1,3,4,6"
- * selects another subset for comparison.  An invalid value falls back to the
- * default rather than failing the stream.
+ * Owner tuning switches (#551), persisted one value per file in the config
+ * directory like waked's aec-reference; each is off or at its long-standing
+ * value until the owner writes it, and is read when a stream starts:
+ *   mic-echo-fir      "1": subtract the measured speaker path (IR taps) from
+ *                     every array microphone ahead of the beamformer
+ *   mic-post-aec      "1": adaptive Speex residual-echo stage on the mono
+ *                     stream during voice turns
+ *   mic-highpass-hz   voice high-pass corner, 20..400 Hz (default 80)
+ * The anti-beam null is the persisted "antibeam" microphone mix mode.
+ * Missing or malformed values keep the default; LE_MIC_TUNING_DIR only
+ * relocates the directory (tests).
  */
-static unsigned int beam_mic_mask(const struct mic_model *model)
-{
-    unsigned int mask = le_beamformer_parse_mics(getenv("LE_MIC_BEAM_MICS"));
+#define MIC_TUNING_DIR "/data/libreecho/config"
+#define MIC_HIGHPASS_DEFAULT_HZ 80
 
-    /* LE_MIC_BEAM_MICS stays the escape hatch for experiments; next a
-     * beam_mics_default list from the model profile. */
-    if (mask && (mask & (mask - 1U)))
-        return mask;
-    if (model->beam_mic_mask)
-        return model->beam_mic_mask;
-    /* Anti-beam and the per-channel FIR want the measured path on every
-     * microphone; the stock four-mic speech subset nulled noticeably
-     * worse.  Without loaded IR taps there is no measured path at all,
-     * so fall back to the stock speech set (lanes 0, 1, 3, 4). */
-    return (mic_ir_ntaps > 0 ||
-            (beam_view && beam_view->antibeam_available))
-               ? LE_BEAM_ALL_MIC_MASK : 0x1BU;
+static long mic_tuning_value(const char *name, long fallback, long minimum,
+                             long maximum)
+{
+    const char *directory = getenv("LE_MIC_TUNING_DIR");
+    char path[256], text[24], *end;
+    FILE *file;
+    long value;
+
+    if (!directory || !directory[0])
+        directory = MIC_TUNING_DIR;
+    if (snprintf(path, sizeof(path), "%s/%s", directory, name) >=
+            (int)sizeof(path) || !(file = fopen(path, "r")))
+        return fallback;
+    if (!fgets(text, sizeof(text), file)) {
+        fclose(file);
+        return fallback;
+    }
+    fclose(file);
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (errno || end == text || (*end && *end != '\n') ||
+        value < minimum || value > maximum)
+        return fallback;
+    return value;
+}
+
+static int mic_echo_fir_enabled(void)
+{
+    return mic_tuning_value("mic-echo-fir", 0, 0, 1) == 1;
+}
+
+static int mic_post_aec_enabled(void)
+{
+    return MIC_POST_AEC_BUILT && mic_tuning_value("mic-post-aec", 0, 0, 1) == 1;
+}
+
+static unsigned int mic_highpass_hz(void)
+{
+    return (unsigned int)mic_tuning_value(
+        "mic-highpass-hz", MIC_HIGHPASS_DEFAULT_HZ, 20, 400);
 }
 
 /*
- * Optional adaptive residual stage after FIR + beamformer + highpass: a
- * single Speex canceller on the mono stream against the speaker reference lane,
- * mopping up what the static IR leaves behind (nonlinearities, drift).
- * Enabled by default; LE_MIC_POST_AEC=0 falls back to FIR-only output.
+ * Microphones fed to the fixed beams.  The default is the stock speech set
+ * (lanes 0, 1, 3 and 4); LE_MIC_BEAM_MICS="all" or a list such as "0,1,3,4,6"
+ * selects another subset for comparison, then a beam_mics_default list in
+ * the model profile.  measured_path (IR taps loaded and the echo FIR or the
+ * anti-beam mode in use) widens the default to all seven microphones, which
+ * nulls the speaker path better.  An invalid value falls back to the default
+ * rather than failing the stream.
  */
-static int mic_post_aec_enabled(void)
+static unsigned int beam_mic_mask(const struct mic_model *model,
+                                  int measured_path)
 {
-    const char *value = getenv("LE_MIC_POST_AEC");
+    unsigned int mask = le_beamformer_parse_mics(getenv("LE_MIC_BEAM_MICS"));
 
-    return !value || strcmp(value, "0") != 0;
+    if (mask && (mask & (mask - 1U)))
+        return mask;
+    if (model->beam_mic_mask && (model->beam_mic_mask &
+                                 (model->beam_mic_mask - 1U)))
+        return model->beam_mic_mask;
+    return measured_path ? LE_BEAM_ALL_MIC_MASK : LE_BEAM_DEFAULT_MIC_MASK;
 }
 
+/* Whether a stream started now would use the measured speaker path. */
+static int measured_path_in_use(void)
+{
+    return mic_ir_ntaps > 0 &&
+           (mic_echo_fir_enabled() ||
+            current_mix_mode() == LE_MIC_MIX_ANTIBEAM);
+}
+
+#if MIC_POST_AEC_BUILT
 /* Echo tail the post stage models, in milliseconds (128 default). */
 static unsigned int mic_post_aec_tail_samples(void)
 {
@@ -749,6 +806,7 @@ static int mic_post_aec_suppress_db(const char *name, int fallback)
         return fallback;
     return (int)parsed;
 }
+#endif
 
 /* Writes the selected lanes as "0,1,3,4"; needs 14 bytes for all seven. */
 static void format_mic_list(unsigned int mask, char *out, size_t size)
@@ -963,7 +1021,8 @@ static int format_status(char *buffer, size_t size,
     int n;
 
     mic_model_load(config->dt_idme_dir, &model);
-    format_mic_list(beam_mic_mask(&model), mics, sizeof(mics));
+    format_mic_list(beam_mic_mask(&model, measured_path_in_use()), mics,
+                    sizeof(mics));
     n = snprintf(
         buffer, size,
         "{\"available\":%s,\"simulated\":false,"
@@ -1000,8 +1059,9 @@ static int format_status(char *buffer, size_t size,
         "\"antibeam_available\":%s,"
         "\"beams\":%d,\"fft\":%d,\"hop\":%d,"
         "\"beam_design\":\"superdirective, white-noise gain >= -3 dB\","
-        "\"highpass_hz\":120,\"vad\":\"native-energy-baseline\","
-        "\"aec\":\"anti-beam-ir\",\"beamforming\":true,\"wake_word\":false}}",
+        "\"highpass_hz\":%u,\"vad\":\"native-energy-baseline\","
+        "\"aec\":false,\"echo_fir\":%s,\"post_aec\":%s,"
+        "\"beamforming\":true,\"wake_word\":false}}",
         available ? "true" : "false",
         capture_active ? "true" : "false",
         capture_active ? "\"raw-stream\"" : "null",
@@ -1012,7 +1072,9 @@ static int format_status(char *buffer, size_t size,
         count, count == MIC_LOGICAL_CHANNELS ? "true" : "false",
         mics, le_mic_mix_name(current_mix_mode()), current_mix_lane(),
         beam_view && beam_view->antibeam_available ? "true" : "false",
-        LE_BEAM_DEFAULT_BEAMS, LE_BEAM_FFT, LE_BEAM_HOP);
+        LE_BEAM_DEFAULT_BEAMS, LE_BEAM_FFT, LE_BEAM_HOP, mic_highpass_hz(),
+        mic_ir_ntaps > 0 && mic_echo_fir_enabled() ? "true" : "false",
+        mic_post_aec_enabled() ? "true" : "false");
     return n < 0 || (size_t)n >= size ? -1 : n;
 }
 
@@ -1151,31 +1213,46 @@ static int16_t mic_ir_hist[2 * MIC_IR_MAX_TAPS];
 static unsigned int mic_ir_pos;
 static unsigned int mic_ir_mask;
 
+/*
+ * Loads LE_VOICE_LOGICAL_CHANNELS x N int16 taps.  The file must hold
+ * exactly that: a size that is not a whole number of seven-channel taps, or
+ * more than MIC_IR_MAX_TAPS taps per channel, is rejected rather than
+ * truncated (the channels would be misaligned).  mic_ir_taps keeps its fixed
+ * MIC_IR_MAX_TAPS row stride whatever N is.
+ */
 static int mic_ir_load(const char *path)
 {
+    static int16_t buf[LE_VOICE_LOGICAL_CHANNELS * MIC_IR_MAX_TAPS];
+    struct stat st;
+    size_t n, ntaps;
     FILE *f;
-    int16_t buf[LE_VOICE_LOGICAL_CHANNELS * MIC_IR_MAX_TAPS];
-    size_t n;
+    int c, k;
 
+    mic_ir_ntaps = 0;
     f = fopen(path, "rb");
     if (!f)
         return -1;
-    n = fread(buf, sizeof(*buf), sizeof(buf) / sizeof(*buf), f);
-    fclose(f);
-    if (n % LE_VOICE_LOGICAL_CHANNELS || n < LE_VOICE_LOGICAL_CHANNELS)
+    if (fstat(fileno(f), &st) < 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 ||
+        st.st_size % (off_t)(LE_VOICE_LOGICAL_CHANNELS * sizeof(*buf)) ||
+        st.st_size > (off_t)sizeof(buf)) {
+        fclose(f);
+        le_log_error("mic ir: %s is not %d channels of 1..%d int16 taps",
+                     path, LE_VOICE_LOGICAL_CHANNELS, MIC_IR_MAX_TAPS);
         return -1;
-    mic_ir_ntaps = (int)(n / LE_VOICE_LOGICAL_CHANNELS);
-    if (mic_ir_ntaps > MIC_IR_MAX_TAPS)
-        mic_ir_ntaps = MIC_IR_MAX_TAPS;
-    {
-        /* store taps reversed: taps_rev[k] = taps[N-1-k] pairs the
-         * oldest->newest window into a normal convolution */
-        int c, k;
-        for (c = 0; c < LE_VOICE_LOGICAL_CHANNELS; ++c)
-            for (k = 0; k < mic_ir_ntaps; ++k)
-                mic_ir_taps[c][k] =
-                    buf[c * mic_ir_ntaps + mic_ir_ntaps - 1 - k];
     }
+    n = fread(buf, sizeof(*buf), (size_t)st.st_size / sizeof(*buf), f);
+    fclose(f);
+    if (n != (size_t)st.st_size / sizeof(*buf))
+        return -1;
+    ntaps = n / LE_VOICE_LOGICAL_CHANNELS;
+    memset(mic_ir_taps, 0, sizeof(mic_ir_taps));
+    /* Store taps reversed: taps_rev[k] = taps[N-1-k] pairs the
+     * oldest->newest reference window into a normal convolution. */
+    for (c = 0; c < LE_VOICE_LOGICAL_CHANNELS; ++c)
+        for (k = 0; k < (int)ntaps; ++k)
+            mic_ir_taps[c][k] = buf[c * ntaps + ntaps - 1 - (size_t)k];
+    mic_ir_ntaps = (int)ntaps;
     memset(mic_ir_hist, 0, sizeof(mic_ir_hist));
     mic_ir_pos = 0;
     le_log_info("mic ir: %d taps/mic", mic_ir_ntaps);
@@ -1318,6 +1395,113 @@ static int mic_file_flag_poll(const char *path, long *sec, long *nsec,
  * If tinycap exits first (the PCM is busy or missing), the client gets an
  * error and not an OK header followed by an empty stream.
  */
+/*
+ * Voice-turn gate for the optional anti-beam and post-AEC stages: opens on
+ * waked's wake_detected broadcast (no esphomed latency) or while esphomed
+ * reports a turn in progress, and stays open ~4 s after the last sign of a
+ * turn.  Socket and file I/O run once per 320 samples (20 ms), never per
+ * sample.  Only used when one of those owner switches is on.
+ */
+struct turn_gate {
+    const char *status_path;
+    const char *wake_path;
+    long status_sec, status_nsec;
+    unsigned int ticks;
+    int open;
+    long hold;
+    int wake_fd;
+    int subscribed;
+};
+
+static void turn_gate_init(struct turn_gate *gate)
+{
+    memset(gate, 0, sizeof(*gate));
+    gate->status_path = getenv("LE_MIC_TURN_STATUS");
+    gate->wake_path = getenv("LE_MIC_WAKE_SOCK");
+    if (!gate->status_path || !gate->status_path[0])
+        gate->status_path = "/run/libreecho/esphome-status.json";
+    if (!gate->wake_path || !gate->wake_path[0])
+        gate->wake_path = "/run/libreecho/wakeword.sock";
+    gate->status_sec = gate->status_nsec = -1;
+    gate->wake_fd = -1;
+}
+
+static void turn_gate_close(struct turn_gate *gate)
+{
+    if (gate->wake_fd >= 0)
+        close(gate->wake_fd);
+    gate->wake_fd = -1;
+}
+
+static void turn_gate_sample(struct turn_gate *gate)
+{
+    if (++gate->ticks < 320)
+        return;
+    gate->ticks = 0;
+    if (gate->wake_fd < 0) {
+        struct sockaddr_un address;
+
+        gate->subscribed = 0;
+        gate->wake_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK |
+                               SOCK_CLOEXEC, 0);
+        if (gate->wake_fd >= 0) {
+            memset(&address, 0, sizeof(address));
+            address.sun_family = AF_UNIX;
+            snprintf(address.sun_path, sizeof(address.sun_path), "%s",
+                     gate->wake_path);
+            if (connect(gate->wake_fd, (struct sockaddr *)&address,
+                        sizeof(address)) < 0 && errno != EINPROGRESS)
+                turn_gate_close(gate);
+        }
+    }
+    if (gate->wake_fd >= 0 && !gate->subscribed) {
+        static const char subscribe[] =
+            "{\"v\":1,\"id\":1,\"cmd\":\"subscribe\",\"args\":{}}\n";
+
+        if (send(gate->wake_fd, subscribe, sizeof(subscribe) - 1,
+                 MSG_NOSIGNAL) >= 0)
+            gate->subscribed = 1;
+    }
+    if (gate->wake_fd >= 0) {
+        char buffer[1024];
+        ssize_t n = recv(gate->wake_fd, buffer, sizeof(buffer) - 1, 0);
+
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            turn_gate_close(gate);
+        } else if (n > 0) {
+            buffer[n] = '\0';
+            if (strstr(buffer, "wake_detected")) {
+                gate->open = 1;
+                if (gate->hold < 64000)
+                    gate->hold = 64000;
+            }
+        }
+    }
+    if (mic_file_flag_poll(gate->status_path, &gate->status_sec,
+                           &gate->status_nsec, "\"in_progress\":true", 0)) {
+        gate->open = 1;
+        if (gate->hold < 64000)
+            gate->hold = 64000;
+    } else if (gate->hold > 0) {
+        gate->hold -= 320;
+        if (gate->hold <= 0)
+            gate->open = 0;
+    }
+}
+
+/*
+ * Streams calibrated mono audio. The OK header is the only success signal a
+ * client gets, so it is written once tinycap has delivered its first period;
+ * that first period is then processed like every later one.
+ *
+ * Optional owner stages (all off by default, see mic_tuning_value): the
+ * per-microphone FIR subtraction of the measured speaker path, the anti-beam
+ * projection (the "antibeam" mix mode, only while the reference carries
+ * playback and no voice turn runs) and the Speex residual-echo stage during
+ * voice turns.  Every output sample leaves in capture order: samples held
+ * for the post stage are flushed into the same output block, never written
+ * around it.
+ */
 static int relay_capture_mono(int client_fd, unsigned long id,
                               const char *header, size_t header_size,
                               const struct micd_config *config)
@@ -1327,10 +1511,12 @@ static int relay_capture_mono(int client_fd, unsigned long id,
     static struct le_beamformer beamformer;
     struct le_voice_calibration calibration;
     struct le_voice_highpass highpass;
-    struct mic_model model;
     struct le_voice_highpass ref_highpass;
+    struct mic_model model;
+    struct turn_gate gate;
     unsigned char input[LE_VOICE_RAW_FRAME_BYTES * 256];
-    int16_t output[512];
+    /* One sample per input frame plus at most one held post-stage frame. */
+    int16_t output[256 + MIC_POST_AEC_FRAME_SAMPLES];
     int16_t post_in[MIC_POST_AEC_FRAME_SAMPLES];
     int16_t post_ref[MIC_POST_AEC_FRAME_SAMPLES];
     int16_t post_out[MIC_POST_AEC_FRAME_SAMPLES];
@@ -1344,9 +1530,16 @@ static int relay_capture_mono(int client_fd, unsigned long id,
     pid_t capture;
     ssize_t count = 0;
     unsigned int digital_gain = digital_gain_from_environment();
-    unsigned int mix_mask = LE_BEAM_DEFAULT_MIC_MASK;
+    unsigned int mix_mask;
+    unsigned int highpass_hz = mic_highpass_hz();
+    int ab_loaded = 0;
+    int ir_subtract;
+    float ab_ref_env = 0.0f;
+    long ab_hold = 0;
     int result = -1;
 
+    memset(&post_aec, 0, sizeof(post_aec));
+    turn_gate_init(&gate);
     if (pipe(pipe_fds) < 0)
         return -1;
     capture = start_capture(config, pipe_fds[1]);
@@ -1365,21 +1558,20 @@ static int relay_capture_mono(int client_fd, unsigned long id,
     le_voice_calibration_init(
         &calibration, miccal, identity_map,
         LE_VOICE_CALIBRATION_DIRECT_Q14);
-    /*
-     * Static measured IR is the only echo cancellation: LE_MIC_IR_FILE
-     * overrides the default location.
-     */
     mic_model_load(config->dt_idme_dir, &model);
     if (model.mic_pos_count)
         le_beamformer_set_positions(model.mic_x_um, model.mic_y_um,
                                     model.mic_pos_count);
-    mic_ir_ntaps = 0;
     {
         const char *ir_path = mic_ir_resolve(config->dt_idme_dir, &model);
+
+        mic_ir_ntaps = 0;
         if (ir_path && mic_ir_load(ir_path) == 0)
             le_log_info("mic ir: taps from %s", ir_path);
     }
-    if (le_beamformer_init(&beamformer, beam_mic_mask(&model),
+    ir_subtract = mic_ir_ntaps > 0 && mic_echo_fir_enabled();
+    mix_mask = beam_mic_mask(&model, measured_path_in_use());
+    if (le_beamformer_init(&beamformer, mix_mask,
                            LE_BEAM_DEFAULT_BEAMS) < 0) {
         close(pipe_fds[0]);
         kill(capture, SIGTERM);
@@ -1387,76 +1579,24 @@ static int relay_capture_mono(int client_fd, unsigned long id,
             ;
         return -1;
     }
-    /*
-     * LE_MIC_ANTIBEAM=1: spatial null onto the measured speaker path H(k)
-     * before beam synthesis; output becomes the projected channel sum.
-     * LE_MIC_ANTIBEAM=auto: same, but only while the playback
-     * reference carries energy (media playback), with hold-off hysteresis.
-     * Uses the same IR file as the static FIR subtraction.
-     */
-    int ab_loaded = 0;
-    /* ab_force: LE_MIC_ANTIBEAM set to anything but "auto"/"0" keeps the
-     * null on permanently.  ab_env_auto: "auto" gates on playback.
-     * Without the env var the "antibeam" mix mode (GUI/API, persisted in
-     * the mic config) gates the same way — taps load whenever the
-     * measured IR file exists so the mode can be switched live. */
-    int ab_force = 0, ab_env_auto = 0;
-    {
-        const char *ab = getenv("LE_MIC_ANTIBEAM");
-        if (mic_ir_ntaps > 0 &&
-            le_beamformer_antibeam_load(&beamformer,
-                                        (const int16_t *)mic_ir_taps,
-                                        mic_ir_ntaps,
-                                        LE_VOICE_LOGICAL_CHANNELS, 1) == 0) {
-            ab_loaded = 1;
-            if (beam_view)
-                beam_view->antibeam_available = 1;
-            ab_env_auto = ab && !strcmp(ab, "auto");
-            ab_force = ab && !ab_env_auto && strcmp(ab, "0");
-            beamformer.antibeam = ab_force;
-            le_log_info("antibeam: %s, %d taps x %u mics",
-                        ab_force ? "always"
-                                 : (ab_env_auto ? "auto (follows playback)"
-                                                : "mode-selectable"),
-                        mic_ir_ntaps, beamformer.mic_count);
-        } else if (ab && strcmp(ab, "0")) {
-            le_log_error("antibeam: load failed, disabled");
-        }
-    }
-    /* Residual IR post-filter behind the anti-beam (see above): only
-     * armed when taps load AND the projection can render. */
-    /* Per-channel static FIR against the speaker reference lane: the stage
-     * that removed the bulk of the measured speaker path in the old
-     * build, ahead of beamforming/anti-beam.  On by default whenever
-     * the measured IR loaded; LE_MIC_IR_SUBTRACT=0 or the runtime
-     * "set_fir" command disables it. */
-    int ir_subtract = 0;
-    {
-        const char *irs = getenv("LE_MIC_IR_SUBTRACT");
-        ir_subtract = mic_ir_ntaps > 0 && (!irs || strcmp(irs, "0") != 0);
-        mic_ir_mask = (1U << LE_VOICE_LOGICAL_CHANNELS) - 1;
-        if (ir_subtract)
-            le_log_info("mic fir: %d taps x %u channels, mask 0x%x",
-                        mic_ir_ntaps, LE_VOICE_LOGICAL_CHANNELS,
-                        mic_ir_mask);
-    }
-    float ab_ref_env = 0.0f;
-    long ab_hold = 0;
-    /* While a voice turn is in progress (wake-word capture + STT) the
-     * engine ducks media fully; the projection is then unnecessary and
-     * would only colour the speech, so it is forced off. */
-    const char *turn_status = getenv("LE_MIC_TURN_STATUS");
-    long turn_sec = -1, turn_nsec = -1;
-    unsigned int ab_gate_ticks = 0;
-    int ab_turn_gate = 0;
-    long gate_hold = 0;
-    int wake_fd = -1;
-    int wake_sub_sent = 0;
-    const char *wake_path = getenv("LE_MIC_WAKE_SOCK");
-    if (!turn_status || !turn_status[0])
-        turn_status = "/run/libreecho/esphome-status.json";
-    if (!wake_path || !wake_path[0])
-        wake_path = "/run/libreecho/wakeword.sock";
+    /* Taps load whenever the measured IR exists, so the "antibeam" mode can
+     * be chosen live; the projection only renders in that mode. */
+    if (mic_ir_ntaps > 0 &&
+        le_beamformer_antibeam_load(&beamformer, &mic_ir_taps[0][0],
+                                    mic_ir_ntaps, MIC_IR_MAX_TAPS,
+                                    LE_VOICE_LOGICAL_CHANNELS, 1) == 0)
+        ab_loaded = 1;
+    beamformer.antibeam = 0;
+    if (beam_view)
+        beam_view->antibeam_available = ab_loaded;
+    if (ab_loaded)
+        le_log_info("antibeam: selectable, %d taps x %u mics", mic_ir_ntaps,
+                    beamformer.mic_count);
+    mic_ir_mask = LE_BEAM_ALL_MIC_MASK;
+    if (ir_subtract)
+        le_log_info("mic fir: %d taps x %u channels", mic_ir_ntaps,
+                    LE_VOICE_LOGICAL_CHANNELS);
+#if MIC_POST_AEC_BUILT
     if (mic_post_aec_enabled()) {
         int suppress = mic_post_aec_suppress_db(
             "LE_MIC_POST_AEC_SUPPRESS_DB", -40);
@@ -1467,38 +1607,31 @@ static int relay_capture_mono(int client_fd, unsigned long id,
         if (le_voice_aec_init_suppress(&post_aec,
                                        MIC_POST_AEC_FRAME_SAMPLES,
                                        tail, suppress, active) == 0) {
-            const char *dn_env = getenv("LE_MIC_POST_AEC_DENOISE");
+            const char *denoise = getenv("LE_MIC_POST_AEC_DENOISE");
+            const char *speex = getenv("LE_MIC_POST_AEC_SPEEX");
 
-            if (dn_env && atoi(dn_env) != 0 &&
+            if (denoise && atoi(denoise) != 0 &&
                 le_voice_aec_set_denoise(&post_aec, 1) == 0) {
-                const char *ndb_env =
-                    getenv("LE_MIC_POST_AEC_NOISE_DB");
+                const char *noise_db = getenv("LE_MIC_POST_AEC_NOISE_DB");
 
-                if (ndb_env)
-                    le_voice_aec_set_noise_db(&post_aec,
-                                              atoi(ndb_env));
-                le_log_info("mic post-aec: denoise on%s%s",
-                            ndb_env ? ", noise " : "",
-                            ndb_env ? ndb_env : "");
+                if (noise_db)
+                    le_voice_aec_set_noise_db(&post_aec, atoi(noise_db));
             }
             post_aec_on = 1;
-            const char *sx_env = getenv("LE_MIC_POST_AEC_SPEEX");
-
-            if (sx_env && !strcmp(sx_env, "0"))
+            if (speex && !strcmp(speex, "0"))
                 speex_on = 0;
-            le_log_info(
-                "mic post-aec: %s tail %u suppress %d/%d dB",
-                speex_on ? "speex" : "passthrough",
-                tail, suppress, active);
+            le_log_info("mic post-aec: %s tail %u suppress %d/%d dB",
+                        speex_on ? "speex" : "passthrough", tail, suppress,
+                        active);
         } else {
             le_log_error("mic post-aec: init failed, disabled");
         }
     }
+#endif
     le_voice_highpass_init(&highpass);
     le_voice_highpass_init(&ref_highpass);
-    le_voice_highpass_set_hz(&highpass, 120.f);
-    le_voice_highpass_set_hz(&ref_highpass, 120.f);
-    mix_mask = beam_mic_mask(&model);
+    le_voice_highpass_set_hz(&highpass, (float)highpass_hz);
+    le_voice_highpass_set_hz(&ref_highpass, (float)highpass_hz);
 
     count = read(pipe_fds[0], input, sizeof(input));
     if (count <= 0) {
@@ -1510,42 +1643,36 @@ static int relay_capture_mono(int client_fd, unsigned long id,
         if (n > 0)
             (void)write_all(client_fd, error, (size_t)n);
     } else if (write_all(client_fd, header, header_size) == 0) {
-        while ((count = read(pipe_fds[0], input + pending,
-                             sizeof(input) - pending)) > 0) {
+        do {
             size_t available = pending + (size_t)count;
             size_t frames = available / LE_VOICE_RAW_FRAME_BYTES;
             size_t consumed = frames * LE_VOICE_RAW_FRAME_BYTES;
-
-        if (frames > 0) {
-            size_t frame;
             size_t out_pos = 0;
+            size_t frame;
 
             for (frame = 0; frame < frames; ++frame) {
                 const uint8_t *raw = input + frame * LE_VOICE_RAW_FRAME_BYTES;
                 int16_t logical[LE_VOICE_LOGICAL_CHANNELS];
+                /* The beamformer runs in every mode, so its selection and
+                   beam view stay warm; the mode only picks the output. */
+                unsigned int mode = current_mix_mode();
+                int ab_gated = ab_loaded && mode == LE_MIC_MIX_ANTIBEAM;
                 int16_t ref = 0;
                 int16_t sample;
-                unsigned int channel;
+                int16_t mixed;
 
                 le_voice_decode_calibrated(raw, &calibration, logical);
-                /* Mix mode: anti-beam is selectable like the other modes
-                 * (set_mix / saved config); LE_MIC_ANTIBEAM keeps working
-                 * as a start-up override. */
-                unsigned int mode = current_mix_mode();
-                int ab_gated = ab_loaded &&
-                               (ab_env_auto || mode == LE_MIC_MIX_ANTIBEAM);
                 if (ir_subtract || post_aec_on || ab_gated)
                     ref = le_voice_unpack_s24_3le(
-                        raw + model.ref_lane *
-                                LE_VOICE_BYTES_PER_SAMPLE);
-                if (ir_subtract &&
-                    (!beam_view || beam_view->fir_enable)) {
+                        raw + model.ref_lane * LE_VOICE_BYTES_PER_SAMPLE);
+                if (ir_subtract && (!beam_view || beam_view->fir_enable)) {
                     int16_t fed[LE_VOICE_LOGICAL_CHANNELS];
+                    unsigned int channel;
 
                     mic_ir_hist[mic_ir_pos] = ref;
-                    mic_ir_hist[mic_ir_pos + mic_ir_ntaps] = ref;
-                    for (channel = 0;
-                         channel < LE_VOICE_LOGICAL_CHANNELS; ++channel)
+                    mic_ir_hist[mic_ir_pos + (unsigned int)mic_ir_ntaps] = ref;
+                    for (channel = 0; channel < LE_VOICE_LOGICAL_CHANNELS;
+                         ++channel)
                         fed[channel] = (mic_ir_mask & (1U << channel))
                             ? mic_ir_subtract(channel, logical[channel])
                             : logical[channel];
@@ -1553,143 +1680,57 @@ static int relay_capture_mono(int client_fd, unsigned long id,
                         mic_ir_pos = 0;
                     memcpy(logical, fed, sizeof(fed));
                 }
-                if (ab_gated || post_aec_on) {
-                    /* Voice-turn gate: opens instantly on waked's
-                     * wake_detected broadcast (no esphomed latency),
-                     * stays open while in_progress is true plus ~1 s,
-                     * or 4 s after a bare wake event (covers turns that
-                     * never reach esphomed). */
-                    /* Socket setup/IO only on the ~20 ms tick: a
-                     * per-sample recv/connect-retry storm would itself
-                     * starve the real-time loop. */
-                    if (++ab_gate_ticks >= 320) {
-                        ab_gate_ticks = 0;
-                        if (wake_fd < 0) {
-                            struct sockaddr_un wa;
-
-                            wake_fd = socket(AF_UNIX,
-                                             SOCK_STREAM | SOCK_NONBLOCK |
-                                             SOCK_CLOEXEC, 0);
-                            if (wake_fd >= 0) {
-                                memset(&wa, 0, sizeof(wa));
-                                wa.sun_family = AF_UNIX;
-                                snprintf(wa.sun_path,
-                                         sizeof(wa.sun_path), "%s",
-                                         wake_path);
-                                if (connect(wake_fd,
-                                            (struct sockaddr *)&wa,
-                                            sizeof(wa)) < 0 &&
-                                    errno != EINPROGRESS) {
-                                    close(wake_fd);
-                                    wake_fd = -1;
-                                }
-                            }
-                        }
-                        if (wake_fd >= 0 && !wake_sub_sent) {
-                            static const char sub[] =
-                                "{\"v\":1,\"id\":1,\"cmd\":\"subscribe\","
-                                "\"args\":{}}\n";
-
-                            if (send(wake_fd, sub, sizeof(sub) - 1,
-                                     MSG_NOSIGNAL) >= 0)
-                                wake_sub_sent = 1;
-                        }
-                        if (wake_fd >= 0) {
-                            char wbuf[1024];
-                            ssize_t wn = recv(wake_fd, wbuf,
-                                              sizeof(wbuf) - 1, 0);
-
-                            if (wn == 0 ||
-                                (wn < 0 && errno != EAGAIN &&
-                                 errno != EWOULDBLOCK)) {
-                                close(wake_fd);
-                                wake_fd = -1;
-                                wake_sub_sent = 0;
-                            } else if (wn > 0) {
-                                wbuf[wn] = '\0';
-                                if (strstr(wbuf, "wake_detected")) {
-                                    ab_turn_gate = 1;
-                                    if (gate_hold < 64000)
-                                        gate_hold = 64000;
-                                }
-                            }
-                        }
-                        if (mic_file_flag_poll(
-                                turn_status, &turn_sec, &turn_nsec,
-                                "\"in_progress\":true", 0)) {
-                            ab_turn_gate = 1;
-                            if (gate_hold < 64000)
-                                gate_hold = 64000;
-                        } else if (gate_hold > 0) {
-                            gate_hold -= 320;
-                            if (gate_hold <= 0)
-                                ab_turn_gate = 0;
-                        }
-                    }
-                }
+                if (ab_gated || post_aec_on)
+                    turn_gate_sample(&gate);
                 if (ab_gated) {
-                    /* Playback envelope on the reference lane: peak-hold with
-                     * fast decay; anti-beam on above on-threshold, off after
-                     * ~2 s below off-threshold (hysteresis + hold). */
-                    float a = ref < 0 ? -(float)ref : (float)ref;
-                    if (a > ab_ref_env)
-                        ab_ref_env = a;
-                    else
-                        ab_ref_env *= 0.9995f;
+                    /* Playback envelope on the reference lane: peak-hold
+                     * with decay; the null renders above the on-threshold
+                     * and for ~2 s after, never during a voice turn. */
+                    float level = ref < 0 ? -(float)ref : (float)ref;
+
+                    if (level > ab_ref_env)
+                        ab_ref_env = level;
+                    else if ((ab_ref_env *= 0.9995f) < 1.0f)
+                        ab_ref_env = 0.0f;
                     if (ab_ref_env > 500.0f)
-                        ab_hold = 32000;        /* 2 s @16 kHz */
+                        ab_hold = 32000;
                     else if (ab_hold > 0)
                         --ab_hold;
-                    beamformer.antibeam = (ab_hold > 0) && !ab_turn_gate;
+                    beamformer.antibeam = ab_hold > 0 && !gate.open;
                 } else {
-                    beamformer.antibeam = ab_force;
+                    beamformer.antibeam = 0;
                 }
-                {
-                    int16_t mixed =
-                        le_beamformer_sample(&beamformer, logical);
-
-                    if (mode == LE_MIC_MIX_AVERAGE)
-                        mixed = le_mic_mix_average(logical, mix_mask);
-                    else if (mode == LE_MIC_MIX_SINGLE)
-                        mixed = le_mic_mix_single(logical, mix_mask,
-                                                  current_mix_lane());
-                    sample =
-                        le_voice_highpass_sample(&highpass, mixed);
-                }
-                /* In passthrough mode (no speex) the post path runs
-                 * always — the AGC gain simply fades between adaptive
-                 * (turn) and 1.0 (idle), which makes the switch
-                 * click-free and loss-free by construction. */
-                if (post_aec_on && (ab_turn_gate || !speex_on)) {
+                mixed = le_beamformer_sample(&beamformer, logical);
+                if (mode == LE_MIC_MIX_AVERAGE)
+                    mixed = le_mic_mix_average(logical, mix_mask);
+                else if (mode == LE_MIC_MIX_SINGLE)
+                    mixed = le_mic_mix_single(logical, mix_mask,
+                                              current_mix_lane());
+                sample = le_voice_highpass_sample(&highpass, mixed);
+                if (post_aec_on && (gate.open || !speex_on)) {
                     post_in[post_fill] = sample;
                     post_ref[post_fill] =
                         le_voice_highpass_sample(&ref_highpass, ref);
                     if (++post_fill == MIC_POST_AEC_FRAME_SAMPLES) {
                         post_fill = 0;
+#if MIC_POST_AEC_BUILT
                         if (speex_on)
                             le_voice_aec_process(&post_aec, post_in,
                                                  post_ref, post_out);
                         else
-                            memcpy(post_out, post_in,
-                                   sizeof(post_in));
-                        apply_digital_gain(post_out,
-                                           MIC_POST_AEC_FRAME_SAMPLES,
-                                           digital_gain);
-                        if (write_all(client_fd, post_out,
-                                      sizeof(post_out)) < 0)
-                            goto relay_done;
+#endif
+                            memcpy(post_out, post_in, sizeof(post_in));
+                        (void)post_ref;
+                        memcpy(output + out_pos, post_out, sizeof(post_out));
+                        out_pos += MIC_POST_AEC_FRAME_SAMPLES;
                     }
                 } else {
-                    /* Turn just ended: emit the partial buffered frame raw
-                     * instead of dropping it — avoids an up-to-10 ms gap
-                     * at the path switch. */
-                    if (post_aec_on && post_fill > 0) {
-                        unsigned int fi;
-
-                        for (fi = 0; fi < post_fill &&
-                                    out_pos < sizeof(output) /
-                                              sizeof(output[0]); ++fi)
-                            output[out_pos++] = post_in[fi];
+                    /* The turn just ended: release the held partial frame
+                     * unprocessed, ahead of this sample. */
+                    if (post_fill > 0) {
+                        memcpy(output + out_pos, post_in,
+                               post_fill * sizeof(post_in[0]));
+                        out_pos += post_fill;
                         post_fill = 0;
                     }
                     output[out_pos++] = sample;
@@ -1703,17 +1744,18 @@ static int relay_capture_mono(int client_fd, unsigned long id,
                               out_pos * sizeof(output[0])) < 0)
                     break;
             }
-        }
-        pending = available - consumed;
-        if (pending > 0)
-            memmove(input, input + consumed, pending);
-        }
+            pending = available - consumed;
+            if (pending > 0)
+                memmove(input, input + consumed, pending);
+        } while ((count = read(pipe_fds[0], input + pending,
+                               sizeof(input) - pending)) > 0);
+        result = count < 0 ? -1 : 0;
     }
-relay_done:
-    result = count < 0 ? -1 : 0;
+#if MIC_POST_AEC_BUILT
     if (post_aec_on)
         le_voice_aec_destroy(&post_aec);
-
+#endif
+    turn_gate_close(&gate);
     beam_view_stop();
     close(pipe_fds[0]);
     kill(capture, SIGTERM);
@@ -1735,7 +1777,8 @@ static void run_stream_worker(int client_fd, unsigned long id, int channel,
         char mics[16];
 
         mic_model_load(config->dt_idme_dir, &model);
-        format_mic_list(beam_mic_mask(&model), mics, sizeof(mics));
+        format_mic_list(beam_mic_mask(&model, measured_path_in_use()), mics,
+                        sizeof(mics));
         n = snprintf(
             data, sizeof(data),
             "{\"format\":\"pcm_s16_le\",\"rate\":16000,"
@@ -1746,7 +1789,8 @@ static void run_stream_worker(int client_fd, unsigned long id, int channel,
             "\"logical_map\":\"measured\","
             "\"beamforming\":\"fixed_beam_select\","
             "\"beams\":%d,\"latency_samples\":%d,"
-            "\"highpass_hz\":120}", mics, LE_BEAM_DEFAULT_BEAMS, LE_BEAM_FFT);
+            "\"highpass_hz\":%u}", mics, LE_BEAM_DEFAULT_BEAMS, LE_BEAM_FFT,
+            mic_highpass_hz());
     } else {
         n = snprintf(data, sizeof(data),
                      "{\"format\":\"pcm_s24_3le\",\"rate\":16000,"
@@ -1845,8 +1889,25 @@ int main(int argc, char **argv)
         int mode, lane;
 
         memset(beam_view, 0, sizeof(*beam_view));
+        /* set_fir's runtime gate; the persisted switch is mic-echo-fir. */
         beam_view->fir_enable = 1;
         saved_mix_settings(&mode, &lane);
+        {
+            /* Anti-beam is selectable from boot when this model's measured
+             * IR loads, not only after the first stream. */
+            struct mic_model model;
+            const char *ir_path;
+
+            mic_model_load(config.dt_idme_dir, &model);
+            ir_path = mic_ir_resolve(config.dt_idme_dir, &model);
+            beam_view->antibeam_available =
+                ir_path && mic_ir_load(ir_path) == 0;
+        }
+        if (mode == LE_MIC_MIX_ANTIBEAM && !beam_view->antibeam_available) {
+            le_log_info("microphone mix antibeam needs IR taps; "
+                        "using the beamformer");
+            mode = LE_MIC_MIX_BEAMFORMER;
+        }
         beam_view->mix_mode = (unsigned int)mode;
         beam_view->mix_lane = lane;
     }
@@ -1857,7 +1918,6 @@ int main(int argc, char **argv)
     }
     le_log_info("microphone daemon listening on %s (capture idle)",
                 config.socket_path);
-
 
     while (running) {
         struct pollfd descriptor;

@@ -171,6 +171,24 @@ after one second, unless it is muted or privacy is on. Nothing streams while
 the option is off or Home Assistant does not own voice. Saves from the web UI
 keep the `esphome_server_wake` key.
 
+## Voice tuning files (experimental, off by default)
+
+A few wake and speech settings from LibreEcho-UI #551 can be changed by
+writing a one-line file in `/data/libreecho/config/`. Missing or malformed
+files keep the long-standing behaviour shown here; changes take effect when
+the named service restarts.
+
+| File | Service | Default | Effect |
+|---|---|---|---|
+| `esphome-preroll-ms` | esphomed | `200` | Audio sent to Home Assistant from before the wake point, 0-1000 ms. |
+| `esphome-stt-agc` | esphomed | `0` (off) | RMS target of a gain stage on the speech sent to Home Assistant, up to 20000. |
+| `wake-lockout-ms` | waked | `1750` | Time after a wake before the next can fire, 500-10000 ms. |
+| `wake-vad-gate` | waked | off | `1` skips wake inference while the energy VAD is quiet. |
+| `wake-sensitivity-wide` | waked | off | `1` maps sensitivity 0-100 to thresholds 0.98-0.30 instead of 0.85-0.30 (the saved number then means a different threshold). |
+
+waked's echo cancellation stays on; `aec-reference` = `0` turns it off as
+before. The microphone-side stages are in `docs/MICROPHONE_ARCHITECTURE.md`.
+
 ## Bluetooth proxy (experimental, off by default)
 
 The satellite can offer Home Assistant a Bluetooth proxy that forwards raw LE

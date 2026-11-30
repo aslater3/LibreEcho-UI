@@ -35,7 +35,13 @@ NETWORKD_SOURCES = src/adapter/networkd.c src/adapter/network_health.c \
 	src/adapter/adapter_server.c src/log.c
 TIMED_SOURCES = src/adapter/timed.c src/log.c
 AUDIOD_SOURCES = src/adapter/audiod.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c
-MICD_SOURCES = src/adapter/micd.c src/adapter/voice_dsp.c src/adapter/voice_aec.c src/adapter/mic_beamformer.c src/adapter/adapter_server.c src/json.c src/log.c
+# micd's optional Speex residual-echo stage (#551, owner switch mic-post-aec)
+# is only built when a SpeexDSP prefix for the target is given on the command
+# line: SPEEX_PREFIX for host builds, ARM_SPEEX_PREFIX when cross-compiling.
+# Without one micd builds as before and reports post_aec unavailable.
+MICD_SPEEX_PREFIX = $(if $(CROSS_COMPILE),$(ARM_SPEEX_PREFIX),$(SPEEX_PREFIX))
+MICD_SOURCES = src/adapter/micd.c src/adapter/voice_dsp.c src/adapter/mic_beamformer.c src/adapter/adapter_server.c src/json.c src/log.c \
+	$(if $(MICD_SPEEX_PREFIX),src/adapter/voice_aec.c)
 LEDD_SOURCES = src/adapter/ledd.c src/adapter/adapter_server.c src/log.c \
 	src/adapter/led_output.c src/adapter/music_visualizer_protocol.c \
 	src/adapter/led_music_director.c src/adapter/led_music_render.c
@@ -152,9 +158,10 @@ $(BUILD)/libreecho-audiod: $(AUDIOD_OBJECTS)
 	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(AUDIOD_OBJECTS) $(LDFLAGS) -lm -o $@
 
 $(BUILD)/libreecho-micd: $(MICD_OBJECTS)
-	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(MICD_OBJECTS) $(LDFLAGS) $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(MICD_OBJECTS) $(LDFLAGS) $(if $(MICD_SPEEX_PREFIX),$(MICD_SPEEX_PREFIX)/lib/libspeexdsp.a) -lm -o $@
 
-$(BUILD)/adapter/voice_aec.o: CPPFLAGS += -I$(SPEEX_PREFIX)/include
+$(BUILD)/adapter/micd.o: CPPFLAGS += $(if $(MICD_SPEEX_PREFIX),-DLE_MIC_POST_AEC=1)
+$(BUILD)/adapter/voice_aec.o: CPPFLAGS += -I$(MICD_SPEEX_PREFIX)/include
 
 $(BUILD)/libreecho-ledd: $(LEDD_OBJECTS)
 	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(LEDD_OBJECTS) $(LDFLAGS) -o $@
@@ -1451,7 +1458,7 @@ $(BUILD)/backend_linux.o $(BUILD)/backend_mock.o: VERSION src/version.h
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 
 release: clean
-	$(MAKE) CROSS_COMPILE="$(CROSS_COMPILE)" CC="$(CC)" CPPFLAGS='$(CPPFLAGS)' ESPHOMED_NOISE="$(ESPHOMED_NOISE)" ESPHOMED_TLS_PREFIX="$(ESPHOMED_TLS_PREFIX)" ESPHOMED_TLS_LIBS="$(ESPHOMED_TLS_LIBS)" WEB_TLS_LIBS="$(WEB_TLS_LIBS)" RADIOD_TLS_LIBS="$(RADIOD_TLS_LIBS)" CFLAGS="-Os -ffunction-sections -fdata-sections" LDFLAGS="$(GC_LDFLAGS)" $(TARGET) $(LOGD_TARGET) $(ADAPTER_TARGETS)
+	$(MAKE) CROSS_COMPILE="$(CROSS_COMPILE)" CC="$(CC)" CPPFLAGS='$(CPPFLAGS)' SPEEX_PREFIX="$(SPEEX_PREFIX)" ARM_SPEEX_PREFIX="$(ARM_SPEEX_PREFIX)" ESPHOMED_NOISE="$(ESPHOMED_NOISE)" ESPHOMED_TLS_PREFIX="$(ESPHOMED_TLS_PREFIX)" ESPHOMED_TLS_LIBS="$(ESPHOMED_TLS_LIBS)" WEB_TLS_LIBS="$(WEB_TLS_LIBS)" RADIOD_TLS_LIBS="$(RADIOD_TLS_LIBS)" CFLAGS="-Os -ffunction-sections -fdata-sections" LDFLAGS="$(GC_LDFLAGS)" $(TARGET) $(LOGD_TARGET) $(ADAPTER_TARGETS)
 	$(MAKE) provenance
 
 provenance:

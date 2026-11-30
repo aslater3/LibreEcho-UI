@@ -16,7 +16,9 @@
 #include "../timezone.h"
 #include "adapter.h"
 #include "esphome_ble_proxy.h"
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -125,6 +127,8 @@ struct state {
  time_t result_time;struct esp_playback playback;int mdns_fd;
  /* Voice-turn duck hold (#550): duck.hold/duck.volume beside the system bus; held: the hold file is ours; refresh: next re-touch (ms). */
  char duck_hold_path[256],duck_volume_path[256];int duck_held,server_heard;uint64_t duck_refresh;
+ /* Owner tuning read at start from /data/libreecho/config (#551): STT pre-roll before the wake point (esphome-preroll-ms, default 200 ms) and the STT AGC RMS target (esphome-stt-agc, 0 = off, the default). */
+ unsigned preroll_samples;int tuning_loaded;float stt_agc_target;
  char process_start[32],boot_id[64],listener_inode[32];unsigned listener_port;
  /* set_ring (#397): when its ledd overlay ends; 0 when none is running. */
  uint64_t action_ring_end;
@@ -342,6 +346,16 @@ static void duck_hold_tick(void){
  if(futimens(fd,NULL)){close(fd);(void)unlink(S.duck_hold_path);S.duck_held=0;return;}
  close(fd);S.duck_held=1;
 }
+/* One owner tuning value from /data/libreecho/config/<name>: a plain decimal
+ * in [0,max]; missing or malformed keeps the default. */
+#ifndef LE_ESPHOME_TUNING_DIR
+#define LE_ESPHOME_TUNING_DIR "/data/libreecho/config"
+#endif
+static unsigned long tuning_value(const char *name,unsigned long fallback,unsigned long max){char path[256],t[24],*end;ssize_t n;int fd;unsigned long v;
+ if(snprintf(path,sizeof path,"%s/%s",LE_ESPHOME_TUNING_DIR,name)>=(int)sizeof path||(fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW))<0)return fallback;
+ n=read(fd,t,sizeof t-1);close(fd);if(n<=0)return fallback;t[n]=0;if(t[n-1]=='\n')t[n-1]=0;if(!t[0]||!isdigit((unsigned char)t[0]))return fallback;errno=0;v=strtoul(t,&end,10);return errno||*end||v>max?fallback:v;}
+static void tuning_load(void){unsigned long pre=tuning_value("esphome-preroll-ms",200,1000),agc=tuning_value("esphome-stt-agc",0,20000);S.preroll_samples=(unsigned)pre*16U;S.stt_agc_target=(float)agc;S.tuning_loaded=1;
+ if(pre!=200||agc)fprintf(stderr,"esphomed: owner tuning: pre-roll %lu ms, STT AGC %s\n",pre,agc?"on":"off");}
 /* Derive the hold and level paths from the system bus directory. */
 static void duck_paths(void){const char *slash=strrchr(S.bus_path,'/');int dir=slash?(int)(slash-S.bus_path):0;S.duck_hold_path[0]=S.duck_volume_path[0]=0;
  if(!slash||dir>200)return;snprintf(S.duck_hold_path,sizeof S.duck_hold_path,"%.*s/duck.hold",dir,S.bus_path);snprintf(S.duck_volume_path,sizeof S.duck_volume_path,"%.*s/duck.volume",dir,S.bus_path);}
@@ -372,7 +386,7 @@ static int voice_start(uint64_t sample,int continued){unsigned char b[256];struc
     already detected here, so HA must start at STT -- with no HA wake engine the
     run otherwise fails instantly with wake-engine-missing. */
  ep_uint(&w,3,1);if(!continued)ep_string(&w,5,"Alexa");if(send_writer(&S.clients[S.owner],90,&w))return -1;
- {unsigned long pre_ms=80;const char*e=getenv("LE_WAKE_PREROLL_MS");if(e&&*e){char*end=NULL;unsigned long v=strtoul(e,&end,10);if(end!=e&&*end=='\0'&&v<=3000)pre_ms=v;}uint64_t pre=pre_ms*16;
+ {uint64_t pre=S.tuning_loaded?S.preroll_samples:3200;
  S.capture_next=sample>pre?sample-pre:0;}if(S.capture_next<S.ring_first)S.capture_next=S.ring_first;S.turn=1;S.turn_deadline=S.now+S.turn_limit;S.continue_turn=S.run_end=S.early_tts=S.tts_done=0;S.tts_url[0]=S.next_url[0]=0;S.announcement=0;S.pipeline=1;S.voice_open=1;if(!continued)event_send(ACTIVITY_VOICE_KEY,"wake_word");event_send(ACTIVITY_VOICE_KEY,"listening");profile("listening");status_write();return 0;
 }
 /* Server-side wake (esphome_server_wake, off by default): open an ESPHome run with
@@ -659,9 +673,10 @@ static void stream_tick(struct io *j,int audio){if(j->fd<0)return;
 }
 /* STT gain: applied when frames leave the ring for Home Assistant, so it
  * covers the whole captured turn -- including audio recorded before the
- * wake event arrived.  LE_ESPHOME_STT_AGC sets the RMS target (0 = off). */
-static float stt_agc_gain=1.0f,stt_agc_target=-1.0f;
-static void capture_agc(int16_t *f,unsigned n){if(stt_agc_target<0){const char *v=getenv("LE_ESPHOME_STT_AGC");stt_agc_target=v?(float)atof(v):0.0f;}if(stt_agc_target<=0)return;
+ * wake event arrived.  S.stt_agc_target is the RMS target (0 = off, the
+ * default; set by the owner in esphome-stt-agc). */
+static float stt_agc_gain=1.0f;
+static void capture_agc(int16_t *f,unsigned n){const float stt_agc_target=S.stt_agc_target;if(stt_agc_target<=0)return;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
  double s2;{int32x4_t vacc=vdupq_n_s32(0);unsigned k;for(k=0;k+8<=n;k+=8){int16x8_t q=vld1q_s16(f+k);vacc=vmlal_s16(vacc,vget_low_s16(q),vget_low_s16(q));vacc=vmlal_s16(vacc,vget_high_s16(q),vget_high_s16(q));}int32x2_t pair=vadd_s32(vget_low_s32(vacc),vget_high_s32(vacc));s2=(double)(int64_t)vget_lane_s32(pair,0)+(double)vget_lane_s32(pair,1);for(;k<n;k++)s2+=(double)f[k]*f[k];}
 #else
@@ -765,6 +780,7 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
  if(le_voice_ns_init(&S.ns,LE_VOICE_NS_DEFAULT_ATTENUATION_DB))return 1;
  /* A hold left by a crashed predecessor goes at once (the engine also ages it out). */
  duck_paths();if(S.duck_hold_path[0])(void)unlink(S.duck_hold_path);
+ tuning_load();
  if(load_configuration()){fprintf(stderr,"esphomed: invalid config or missing stable MAC\n");return 1;}
  /* Explicit diagnostics never overrides a provisioned key. */
  memset(&a,0,sizeof a);a.sin_family=AF_INET;a.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,bind_addr,&a.sin_addr)!=1)return 2;

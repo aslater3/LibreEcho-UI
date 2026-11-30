@@ -24,7 +24,7 @@ SOURCES = [
     "src/adapter/wake_arbiter.c", "src/peer_auth.c",
 ]
 CASES = ["validation", "reload", "failure", "recovery", "queued", "capture",
-         "timeout", "retirement"]
+         "timeout", "retirement", "tuning"]
 
 
 def main():

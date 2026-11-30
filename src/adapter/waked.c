@@ -4,7 +4,7 @@
 #include "clap_detector.h"
 #include "smoke_alarm_detector.h"
 #include "voice_aec.h"
-
+#include "voice_aec_guard.h"
 #include "voice_dsp.h"
 #include "voice_reference.h"
 #include "voice_stream.h"
@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,6 +51,10 @@
  * the house key beside it. Fixed paths, not arguments: the init script ships
  * in the ramdisk and must work with older waked payloads. */
 #define DEFAULT_WEB_CONFIG "/data/libreecho/config/web-config.json"
+/* Pause between microphone stream (re)connect attempts. */
+#define MIC_RETRY_MS 1000
+/* Bound on micd's stream answer, so a stuck micd cannot hold the loop. */
+#define MIC_HANDSHAKE_TIMEOUT_MS 2000
 #define DEFAULT_PEER_KEY "/data/libreecho/config/peer.key"
 /* The wake word's level is measured over this much audio before detection. */
 #define ARB_LEVEL_SAMPLES (LE_VOICE_AEC_RATE * 8U / 10U)
@@ -215,6 +220,14 @@ static int connect_mic_stream(const char *socket_path)
     if (connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
         write_all(fd, request, sizeof(request) - 1) < 0)
         goto fail;
+    {
+        struct timeval timeout = {MIC_HANDSHAKE_TIMEOUT_MS / 1000,
+                                  (MIC_HANDSHAKE_TIMEOUT_MS % 1000) * 1000};
+
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                       sizeof(timeout)) < 0)
+            goto fail;
+    }
     while (used + 1 < sizeof(response)) {
         ssize_t count = read(fd, response + used, 1);
 
@@ -252,17 +265,66 @@ static void preroll_write(int16_t *preroll, size_t *position,
     }
 }
 
+/*
+ * Owner tuning switches, persisted one value per file in the config
+ * directory like aec-reference and vad-floor-rms; every one is off or at its
+ * long-standing value unless the owner writes it:
+ *   wake-sensitivity-wide  "1": sensitivity 0..100 spans thresholds
+ *                          0.98..0.30 instead of 0.85..0.30
+ *   wake-vad-gate          "1": skip wake inference while the VAD is quiet
+ *   wake-lockout-ms        re-trigger lockout, 500..10000 (default 1750)
+ * Anything missing or malformed keeps the default.  LE_WAKE_CONFIG_DIR only
+ * relocates the directory (tests).
+ */
+#define WAKE_CONFIG_DIR "/data/libreecho/config"
+
+static long wake_config_value(const char *name, long fallback, long minimum,
+                              long maximum)
+{
+    const char *directory = getenv("LE_WAKE_CONFIG_DIR");
+    char path[256], text[24], *end;
+    FILE *file;
+    long value;
+
+    if (!directory || !directory[0])
+        directory = WAKE_CONFIG_DIR;
+    if (snprintf(path, sizeof(path), "%s/%s", directory, name) >=
+            (int)sizeof(path) || !(file = fopen(path, "r")))
+        return fallback;
+    if (!fgets(text, sizeof(text), file)) {
+        fclose(file);
+        return fallback;
+    }
+    fclose(file);
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (errno || end == text || (*end && *end != '\n') ||
+        value < minimum || value > maximum)
+        return fallback;
+    return value;
+}
+
+static int wide_sensitivity;
+
+static float sensitivity_top(void)
+{
+    return wide_sensitivity ? 0.98f : 0.85f;
+}
+
+static float sensitivity_step(void)
+{
+    return wide_sensitivity ? 0.0068f : 0.0044f;
+}
+
 #ifdef LE_WAKE_ENGINE_ONNX
-/* Threshold range 0.30 (most sensitive) to 0.98 (most strict); the strict
- * end covers hand-tuned setups that run accept scores near 1.0. */
 static float sensitivity_threshold(int sensitivity)
 {
-    float threshold = 0.98f - (float)sensitivity * 0.0068f;
+    float threshold = sensitivity_top() - (float)sensitivity * sensitivity_step();
 
     if (threshold < 0.30f)
         threshold = 0.30f;
-    if (threshold > 0.98f)
-        threshold = 0.98f;
+    if (threshold > sensitivity_top())
+        threshold = sensitivity_top();
     return threshold;
 }
 #endif
@@ -270,7 +332,7 @@ static float sensitivity_threshold(int sensitivity)
 static int threshold_sensitivity(float threshold)
 {
     int sensitivity =
-        (int)((0.98f - threshold) / 0.0068f + 0.5f);
+        (int)((sensitivity_top() - threshold) / sensitivity_step() + 0.5f);
 
     if (sensitivity < 0)
         sensitivity = 0;
@@ -807,7 +869,9 @@ static void handle_control_client(
     close(client_fd);
 }
 
-static int process_frame(struct le_voice_reference *reference,
+static int process_frame(struct le_voice_aec *aec,
+                         struct le_voice_aec_guard *guard,
+                         struct le_voice_reference *reference,
                          struct le_voice_vad *vad,
                          struct le_wake_worker *wake_worker,
                          struct waked_ipc *ipc,
@@ -818,6 +882,7 @@ static int process_frame(struct le_voice_reference *reference,
                          uint64_t dump_limit,
                          struct waked_metrics *metrics)
 {
+    int16_t far_end[LE_VOICE_AEC_FRAME_SAMPLES];
     int16_t clean[LE_VOICE_AEC_FRAME_SAMPLES];
     struct le_voice_vad_result vad_result;
     float vad_score;
@@ -827,13 +892,17 @@ static int process_frame(struct le_voice_reference *reference,
     size_t dump_count = LE_VOICE_AEC_FRAME_SAMPLES;
 
     metrics->playback_active = playback_active;
+    (void)le_voice_aec_guard_update(guard, aec, reference,
+                                    playback_active, now_ns);
     if (playback_active) {
-        int16_t far_end[LE_VOICE_AEC_FRAME_SAMPLES];
-
         le_voice_reference_read(reference, far_end,
                                 LE_VOICE_AEC_FRAME_SAMPLES);
+        le_voice_aec_process(aec, microphone, far_end, clean);
+        ++metrics->aec_frames;
+    } else {
+        memset(far_end, 0, sizeof(far_end));
+        memcpy(clean, microphone, sizeof(clean));
     }
-    memcpy(clean, microphone, sizeof(clean));
     vad_result = le_voice_vad_process(
         vad, clean, LE_VOICE_AEC_FRAME_SAMPLES);
     vad_score = vad_result.noise_energy
@@ -898,13 +967,18 @@ static int process_frame(struct le_voice_reference *reference,
         return 0;
     if (dump_count > dump_limit - metrics->dump_samples)
         dump_count = (size_t)(dump_limit - metrics->dump_samples);
-    ssize_t wr = write(dump_fd, clean, dump_count * sizeof(clean[0]));
-    if (wr < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EPIPE)
-            return 0;  // Fifo voll/kein Leser: Frame droppen statt stauen
-        return -1;
+    {
+        ssize_t written = write(dump_fd, clean, dump_count * sizeof(clean[0]));
+
+        if (written < 0) {
+            /* A full dump FIFO or one without a reader: drop this frame
+             * rather than stall the wake path. */
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EPIPE)
+                return 0;
+            return -1;
+        }
+        metrics->dump_samples += (uint64_t)written / sizeof(clean[0]);
     }
-    metrics->dump_samples += (uint64_t)(wr / sizeof(clean[0]));
     return metrics->dump_samples >= dump_limit ? 1 : 0;
 }
 
@@ -918,6 +992,8 @@ static const char *wake_second_name(const char *directory)
 static int run_waked(const struct waked_config *config)
 {
     struct le_voice_reference reference;
+    struct le_voice_aec aec;
+    struct le_voice_aec_guard aec_guard;
     struct le_voice_vad vad;
     struct le_wake_worker wake_worker;
     struct le_wake_worker_metrics wake_metrics;
@@ -930,12 +1006,15 @@ static int run_waked(const struct waked_config *config)
     uint64_t dump_limit =
         (uint64_t)config->dump_seconds * LE_VOICE_AEC_RATE;
     int microphone_fd = -1;
+    long long microphone_retry_ms = 0;
     int dump_fd = -1;
     int result = -1;
     size_t i;
 
     memset(&reference, 0, sizeof(reference));
     reference.fd = -1;
+    memset(&aec, 0, sizeof(aec));
+    le_voice_aec_guard_init(&aec_guard, LE_VOICE_AEC_GUARD_STATUS_PATH);
     memset(&wake_worker, 0, sizeof(wake_worker));
     memset(&wake_metrics, 0, sizeof(wake_metrics));
     memset(&metrics, 0, sizeof(metrics));
@@ -957,6 +1036,7 @@ static int run_waked(const struct waked_config *config)
     le_wake_arbiter_init(&ipc.arbiter, DEFAULT_WEB_CONFIG,
                          DEFAULT_PEER_KEY, 1);
     le_wake_led_init(&ipc.led, config->led_socket);
+    wide_sensitivity = wake_config_value("wake-sensitivity-wide", 0, 0, 1) == 1;
     ipc.sensitivity =
         threshold_sensitivity(config->wake_threshold);
     for (i = 0; i < MAX_WAKE_SUBSCRIBERS; ++i)
@@ -983,6 +1063,11 @@ static int run_waked(const struct waked_config *config)
     if (le_voice_reference_open(&reference,
                                 config->reference_socket) < 0) {
         perror("waked: reference socket");
+        goto out;
+    }
+    if (le_voice_aec_init(&aec, LE_VOICE_AEC_FRAME_SAMPLES,
+                          LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES) < 0) {
+        fprintf(stderr, "waked: unable to initialize AEC\n");
         goto out;
     }
     le_voice_vad_init(&vad);
@@ -1018,18 +1103,32 @@ static int run_waked(const struct waked_config *config)
             &wake_worker, WAKE_NEAR_MISS_FLOOR,
             wake_near_miss_received, NULL) < 0)
         goto out;
-#endif
-    while (running) {
-        microphone_fd = connect_mic_stream(config->mic_socket);
-        if (microphone_fd >= 0)
-            break;
-        fprintf(stderr,
-                "waked: microphone stream unavailable, retrying in 1 s\n");
-        sleep(1);
+    {
+        int vad_gate = wake_config_value("wake-vad-gate", 0, 0, 1) == 1;
+        long lockout_ms = wake_config_value(
+            "wake-lockout-ms", LE_WAKE_LOCKOUT_DEFAULT_MS,
+            LE_WAKE_LOCKOUT_MIN_MS, LE_WAKE_LOCKOUT_MAX_MS);
+
+        if (le_wake_worker_set_options(&wake_worker, vad_gate,
+                                       (unsigned int)lockout_ms) < 0)
+            goto out;
+        if (vad_gate || lockout_ms != LE_WAKE_LOCKOUT_DEFAULT_MS ||
+            wide_sensitivity)
+            fprintf(stderr,
+                    "waked: owner tuning: vad-gate=%s lockout=%ld ms "
+                    "sensitivity=%s\n", vad_gate ? "on" : "off", lockout_ms,
+                    wide_sensitivity ? "wide" : "standard");
     }
-    if (microphone_fd < 0)
-        goto out;
+#endif
+    /* A micd that is not ready yet is retried from the poll loop below. */
+    microphone_fd = connect_mic_stream(config->mic_socket);
+    if (microphone_fd < 0) {
+        perror("waked: microphone stream (retrying)");
+        microphone_retry_ms = monotonic_milliseconds() + MIC_RETRY_MS;
+    }
     if (config->dump_path) {
+        /* Non-blocking so a dump FIFO without a reader drops frames instead
+         * of stalling wake detection. */
         dump_fd = open(config->dump_path,
                        O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK, 0600);
         if (dump_fd < 0) {
@@ -1071,6 +1170,24 @@ static int run_waked(const struct waked_config *config)
         descriptors[4].revents = 0;
         if (poll_timeout < 0 || poll_timeout > 1000)
             poll_timeout = 1000;
+        if (microphone_fd < 0) {
+            /* Retry on a timer from this loop: control clients and wake
+             * events stay served while micd is away. */
+            long long now_ms = monotonic_milliseconds();
+
+            if (now_ms >= microphone_retry_ms) {
+                microphone_fd = connect_mic_stream(config->mic_socket);
+                microphone_used = 0;
+                if (microphone_fd >= 0)
+                    fprintf(stderr, "waked: microphone stream connected\n");
+                else
+                    microphone_retry_ms = now_ms + MIC_RETRY_MS;
+            }
+            descriptors[0].fd = microphone_fd;
+            if (microphone_fd < 0 && microphone_retry_ms - now_ms < poll_timeout)
+                poll_timeout = (int)(microphone_retry_ms - now_ms) > 0
+                    ? (int)(microphone_retry_ms - now_ms) : 0;
+        }
         poll_result = poll(descriptors, 5, poll_timeout);
         if (poll_result < 0 && errno == EINTR)
             continue;
@@ -1082,7 +1199,11 @@ static int run_waked(const struct waked_config *config)
                     "waked: warning: unable to stop wake LED indicator\n");
         if (descriptors[1].revents & POLLIN)
             (void)le_voice_reference_drain(&reference);
-
+        le_voice_aec_guard_status(
+            &aec_guard, &reference,
+            le_voice_reference_active(&reference, monotonic_nanoseconds(),
+                                      REFERENCE_TIMEOUT_NS),
+            metrics.aec_frames, monotonic_nanoseconds(), 0);
         if (descriptors[3].revents & POLLIN) {
             struct le_wake_event event;
             ssize_t count;
@@ -1101,61 +1222,55 @@ static int run_waked(const struct waked_config *config)
                 handle_control_client(
                     &ipc, &wake_worker, &metrics, client_fd);
         }
-        if (microphone_fd >= 0 &&
+        if (microphone_fd >= 0 && !(descriptors[0].revents & POLLIN) &&
             (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
             close(microphone_fd);
             microphone_fd = -1;
+            microphone_retry_ms = monotonic_milliseconds() + MIC_RETRY_MS;
+            fprintf(stderr, "waked: microphone stream lost, reconnecting\n");
+            continue;
         }
         if (microphone_fd >= 0 && (descriptors[0].revents & POLLIN)) {
             ssize_t count = read(
                 microphone_fd, microphone_bytes + microphone_used,
                 sizeof(microphone_bytes) - microphone_used);
 
-            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+                              errno == EINTR))
                 continue;
             if (count <= 0) {
+                /* micd restarted its worker: reconnect instead of exiting,
+                 * so the wake word comes back on its own. */
                 close(microphone_fd);
                 microphone_fd = -1;
-            } else {
-                microphone_used += (size_t)count;
-                while (microphone_used >=
-                       LE_VOICE_AEC_FRAME_SAMPLES * sizeof(int16_t)) {
-                    int16_t microphone[LE_VOICE_AEC_FRAME_SAMPLES];
-                    const size_t frame_bytes =
-                        LE_VOICE_AEC_FRAME_SAMPLES * sizeof(int16_t);
-                    int frame_result;
-
-                    memcpy(microphone, microphone_bytes, frame_bytes);
-                    memmove(microphone_bytes,
-                            microphone_bytes + frame_bytes,
-                            microphone_used - frame_bytes);
-                    microphone_used -= frame_bytes;
-                    frame_result = process_frame(
-                        &reference, &vad, &wake_worker, &ipc, microphone,
-                        preroll, &preroll_position, dump_fd, dump_limit,
-                        &metrics);
-                    if (frame_result < 0)
-                        goto out;
-                    if (frame_result > 0) {
-                        result = 0;
-                        goto out;
-                    }
-                }
+                microphone_retry_ms = monotonic_milliseconds() + MIC_RETRY_MS;
+                fprintf(stderr,
+                        "waked: microphone stream lost, reconnecting\n");
+                continue;
             }
-        }
-        /* Mic stream ended: reconnect instead of dying, so a micd-side
-         * worker restart does not permanently kill the wakeword path. */
-        if (microphone_fd < 0) {
-            const struct timespec retry_delay = {0, 200000000L};
+            microphone_used += (size_t)count;
+            while (microphone_used >=
+                   LE_VOICE_AEC_FRAME_SAMPLES * sizeof(int16_t)) {
+                int16_t microphone[LE_VOICE_AEC_FRAME_SAMPLES];
+                const size_t frame_bytes =
+                    LE_VOICE_AEC_FRAME_SAMPLES * sizeof(int16_t);
+                int frame_result;
 
-            fprintf(stderr,
-                    "waked: microphone stream lost, reconnecting\n");
-            microphone_used = 0;
-            while (running) {
-                nanosleep(&retry_delay, NULL);
-                microphone_fd = connect_mic_stream(config->mic_socket);
-                if (microphone_fd >= 0)
-                    break;
+                memcpy(microphone, microphone_bytes, frame_bytes);
+                memmove(microphone_bytes,
+                        microphone_bytes + frame_bytes,
+                        microphone_used - frame_bytes);
+                microphone_used -= frame_bytes;
+                frame_result = process_frame(
+                    &aec, &aec_guard, &reference, &vad, &wake_worker, &ipc, microphone,
+                    preroll, &preroll_position, dump_fd, dump_limit,
+                    &metrics);
+                if (frame_result < 0)
+                    goto out;
+                if (frame_result > 0) {
+                    result = 0;
+                    goto out;
+                }
             }
         }
     }
@@ -1171,13 +1286,16 @@ out:
     metrics.max_wake_score = wake_metrics.max_score;
     metrics.max_inference_us = wake_metrics.max_inference_us;
 #endif
+    le_voice_aec_guard_status(&aec_guard, &reference, 0,
+                              metrics.aec_frames, monotonic_nanoseconds(),
+                              1);
     fprintf(stderr,
             "waked: frames=%llu aec_frames=%llu vad_active_frames=%llu "
             "wake_scores=%llu wake_events=%llu max_wake_score=%.6f "
             "max_inference_us=%u wake_dropped_blocks=%llu "
             "wake_failed=%s "
             "ref_packets=%u ref_underflows=%u ref_overruns=%u "
-            "ref_discontinuities=%u\n",
+            "ref_discontinuities=%u aec_resets=%u\n",
             (unsigned long long)metrics.processed_frames,
             (unsigned long long)metrics.aec_frames,
             (unsigned long long)metrics.vad_active_frames,
@@ -1187,7 +1305,7 @@ out:
             (unsigned long long)wake_metrics.dropped_blocks,
             wake_metrics.failed ? "true" : "false",
             reference.packets, reference.underflows, reference.overruns,
-            reference.discontinuities);
+            reference.discontinuities, aec_guard.aec_resets);
     if (dump_fd >= 0)
         close(dump_fd);
     if (microphone_fd >= 0)
@@ -1207,6 +1325,7 @@ out:
     if (ipc.listen_fd >= 0)
         close(ipc.listen_fd);
     unlink(config->socket_path);
+    le_voice_aec_destroy(&aec);
     le_voice_reference_close(&reference);
     free(preroll);
     return result;

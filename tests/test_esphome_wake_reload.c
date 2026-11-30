@@ -7,6 +7,7 @@
 #undef main
 #include "adapter/wake_engine.h"
 #include <assert.h>
+#include <math.h>
 #include <pthread.h>
 
 static void require(int condition, const char *message)
@@ -227,6 +228,68 @@ static void start(struct le_wake_worker *worker, struct waked_ipc *ipc,
     memset(owned_directory, 'X', strlen(owned_directory));
 }
 
+/* Owner wake tuning (#551): every switch defaults to the long-standing
+ * behaviour; the files only take exact in-range values; the worker lockout
+ * follows le_wake_worker_set_options. */
+static void put_tuning(const char *directory, const char *name, const char *text)
+{
+    char path[1100];
+    FILE *file;
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    file = fopen(path, "w");
+    require(file != NULL, "tuning file");
+    fputs(text, file);
+    fclose(file);
+}
+
+static void tuning(struct le_wake_worker *worker, struct waked_ipc *ipc,
+                   const char *models)
+{
+    char directory[1100];
+    snprintf(directory, sizeof(directory), "%s/tuning", models);
+    require(mkdir(directory, 0700) == 0, "tuning directory");
+    require(setenv("LE_WAKE_CONFIG_DIR", directory, 1) == 0, "setenv");
+    require(wake_config_value("wake-lockout-ms", 1750, 500, 10000) == 1750 &&
+            wake_config_value("wake-vad-gate", 0, 0, 1) == 0 &&
+            wake_config_value("wake-sensitivity-wide", 0, 0, 1) == 0,
+            "tuning defaults changed");
+    put_tuning(directory, "wake-lockout-ms", "4000\n");
+    require(wake_config_value("wake-lockout-ms", 1750, 500, 10000) == 4000,
+            "lockout file ignored");
+    put_tuning(directory, "wake-lockout-ms", "99\n");
+    require(wake_config_value("wake-lockout-ms", 1750, 500, 10000) == 1750,
+            "out-of-range lockout accepted");
+    put_tuning(directory, "wake-lockout-ms", "4s\n");
+    require(wake_config_value("wake-lockout-ms", 1750, 500, 10000) == 1750,
+            "malformed lockout accepted");
+    wide_sensitivity = 0;
+    require(fabsf(sensitivity_threshold(68) - 0.5508f) < 0.001f,
+            "standard sensitivity curve changed");
+    require(threshold_sensitivity(sensitivity_threshold(40)) == 40,
+            "standard curve does not round-trip");
+    wide_sensitivity = 1;
+    require(fabsf(sensitivity_threshold(68) - 0.5176f) < 0.001f &&
+            fabsf(sensitivity_threshold(0) - 0.98f) < 0.001f,
+            "wide sensitivity curve wrong");
+    require(threshold_sensitivity(sensitivity_threshold(40)) == 40,
+            "wide curve does not round-trip");
+    wide_sensitivity = 0;
+    require(le_wake_worker_set_options(worker, 0, 100) < 0 &&
+            le_wake_worker_set_options(worker, 0, 20000) < 0,
+            "out-of-range lockout accepted by the worker");
+    /* Default 1.75 s lockout: a second wake 2 s later fires.  The lockout
+     * in force when a wake fires decides how long the next is held back. */
+    sequence(worker, ipc, 900, 100000, 1);
+    require(le_wake_worker_set_options(worker, 0, 4000) == 0, "set options");
+    sequence(worker, ipc, 900, 132000, 1);
+    /* That wake fired under a 4 s lockout: the next one 2 s later waits. */
+    sequence(worker, ipc, 900, 164000, 0);
+    sequence(worker, ipc, 900, 200000, 1);
+    require(le_wake_worker_set_options(worker, 0, LE_WAKE_LOCKOUT_DEFAULT_MS) == 0,
+            "restore options");
+    unsetenv("LE_WAKE_CONFIG_DIR");
+}
+
 static void validation(struct le_wake_worker *worker, struct waked_ipc *ipc)
 {
     static const char *invalid[] = {
@@ -441,6 +504,7 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "capture")) capture_continues(&worker, &ipc);
     else if (!strcmp(argv[1], "timeout")) timed_out_reload(&worker, &ipc);
     else if (!strcmp(argv[1], "retirement")) slow_retirement(&worker, &ipc);
+    else if (!strcmp(argv[1], "tuning")) tuning(&worker, &ipc, argv[2]);
     else require(0, "unknown fixture case");
     le_wake_worker_stop(&worker, NULL);
     require(!worker.implementation && compute_active == 0, "worker cleanup failed");

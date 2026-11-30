@@ -119,11 +119,6 @@ void le_voice_aec_process(struct le_voice_aec *aec,
         speex_preprocess_run((SpeexPreprocessState *)aec->preprocess_state, output);
 }
 
-void le_voice_aec_poll(struct le_voice_aec *aec)
-{
-    /* Runtime reconfiguration is an AEC3-only feature for now. */
-    (void)aec;
-}
 
 void le_voice_aec_destroy(struct le_voice_aec *aec)
 {

@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory(prefix='esphomed-suite-',dir=scratch) as direct
   'timer-lifecycle':['tests/test_esphomed_timer_lifecycle.c']+common,
   'idle':['tests/test_esphomed_idle.c']+common,
   'duck-hold':['tests/test_esphomed_duck_hold.c']+common,
+  'tuning':['tests/test_esphomed_tuning.c']+common,
  }
  for name,sources in cases.items():
   binary=d/name;run(flags+sources+libs+['-o',binary])
@@ -56,6 +57,9 @@ with tempfile.TemporaryDirectory(prefix='esphomed-suite-',dir=scratch) as direct
   elif name=='duck-hold':
    for case in ['off-without-custom-level','local-turn-holds-until-playback-ends','turn-clear-and-cancel-release','level-switched-off-mid-turn','server-wake-waits-for-wake-word','no-bus-path-directory']:
     with tempfile.TemporaryDirectory(prefix='duck-',dir=d) as private:run([binary,case,private],env)
+  elif name=='tuning':
+   for case in ['defaults','owner-values','malformed-keeps-defaults']:
+    with tempfile.TemporaryDirectory(prefix='tuning-',dir=d) as private:run([binary,case,private],env)
   elif name=='idle':
    for case in ['quiet-owner-pinged','silent-owner-dropped','idle-disconnect-no-error-flash','active-turn-disconnect-flashes']:
     with tempfile.TemporaryDirectory(prefix='idle-',dir=d) as private:run([binary,case,private],env)

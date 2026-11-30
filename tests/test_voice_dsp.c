@@ -116,6 +116,15 @@ int main(void)
         (void)le_voice_highpass_sample(&highpass, 1000);
     CHECK(le_voice_highpass_sample(&highpass, 1000) >= -1);
     CHECK(le_voice_highpass_sample(&highpass, 1000) <= 1);
+    /* The default corner is still the long-standing 80 Hz Q15 coefficient;
+     * a corner can be set (#551) and 0 Hz bypasses the filter. */
+    le_voice_highpass_init(&highpass);
+    CHECK(highpass.coefficient_q15 == 31755);
+    le_voice_highpass_set_hz(&highpass, 120.0f);
+    CHECK(highpass.coefficient_q15 > 30000 && highpass.coefficient_q15 < 31755);
+    le_voice_highpass_set_hz(&highpass, 0.0f);
+    CHECK(highpass.coefficient_q15 == 0);
+    CHECK(le_voice_highpass_sample(&highpass, 1234) == 1234);
 
     le_voice_vad_init(&vad);
     memset(frame, 0, sizeof(frame));

@@ -139,13 +139,15 @@ int16_t le_mic_mix_single(const int16_t logical[LE_VOICE_LOGICAL_CHANNELS],
                           unsigned int mic_mask, int lane);
 
 /*
- * Enable the anti-beam spatial null: taps are the measured speaker->mic
- * impulse responses, int16, [channel][ntaps] (as in echo-ir.bin; pass
- * reversed=1 when taps arrive reversed, like the FIR dot-product layout).
- * Only the channels selected by mic_mask are used.  Returns 0 on success.
+ * Load the anti-beam spatial null: taps are the measured speaker->mic
+ * impulse responses, int16, channel c's ntaps taps starting at
+ * taps[c * stride] (stride >= ntaps; pass reversed=1 when taps arrive
+ * reversed, like the FIR dot-product layout).  Only the first LE_BEAM_FFT
+ * taps shape H(k).  Only the channels selected by mic_mask are used.
+ * Returns 0 on success; the null itself renders while ->antibeam is set.
  */
 int le_beamformer_antibeam_load(struct le_beamformer *beamformer,
-                                const int16_t *taps, int ntaps, int channels,
-                                int reversed);
+                                const int16_t *taps, int ntaps, int stride,
+                                int channels, int reversed);
 
 #endif

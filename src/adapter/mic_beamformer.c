@@ -606,14 +606,14 @@ int16_t le_mic_mix_single(const int16_t logical[LE_VOICE_LOGICAL_CHANNELS],
 }
 
 int le_beamformer_antibeam_load(struct le_beamformer *bf,
-                                const int16_t *taps, int ntaps, int channels,
-                                int reversed)
+                                const int16_t *taps, int ntaps, int stride,
+                                int channels, int reversed)
 {
     float re[LE_BEAM_FFT], im[LE_BEAM_FFT];
     unsigned int m;
     int k, t;
 
-    if (!bf || !taps || ntaps <= 0)
+    if (!bf || !taps || ntaps <= 0 || stride < ntaps || channels <= 0)
         return -1;
     memset(bf->ab_re, 0, sizeof(bf->ab_re));
     memset(bf->ab_im, 0, sizeof(bf->ab_im));
@@ -624,8 +624,10 @@ int le_beamformer_antibeam_load(struct le_beamformer *bf,
             return -1;
         for (k = 0; k < LE_BEAM_FFT; ++k) {
             t = reversed ? ntaps - 1 - k : k;
-            re[k] = (t >= 0 && t < ntaps) ? (float)taps[c * ntaps + t] / 32768.f
-                                        : 0.0f;
+            re[k] = (t >= 0 && t < ntaps)
+                        ? (float)taps[(size_t)c * (size_t)stride +
+                                      (size_t)t] / 32768.f
+                        : 0.0f;
             im[k] = 0.0f;
         }
         fft(bf, re, im);
@@ -635,6 +637,5 @@ int le_beamformer_antibeam_load(struct le_beamformer *bf,
             bf->ab_den[k] += re[k] * re[k] + im[k] * im[k];
         }
     }
-    bf->antibeam = 1;
     return 0;
 }

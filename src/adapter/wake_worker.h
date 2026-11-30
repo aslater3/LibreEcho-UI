@@ -112,6 +112,18 @@ int le_wake_worker_set_near_miss(
 int le_wake_worker_set_threshold(
     struct le_wake_worker *worker, float accept_threshold);
 
+/*
+ * Optional tuning, both off/unchanged unless the owner asks (waked reads them
+ * from /data/libreecho/config): vad_gate skips inference while the energy VAD
+ * is quiet and replays the last 1.6 s when it opens; lockout_ms is the
+ * re-trigger lockout after an accepted wake (default 1750, 500..10000).
+ */
+#define LE_WAKE_LOCKOUT_DEFAULT_MS 1750U
+#define LE_WAKE_LOCKOUT_MIN_MS 500U
+#define LE_WAKE_LOCKOUT_MAX_MS 10000U
+int le_wake_worker_set_options(struct le_wake_worker *worker, int vad_gate,
+                               unsigned int lockout_ms);
+
 /* Reload on the existing inference thread using owned startup settings and
  * the live threshold. Submit/threshold/reload/stop have one control owner.
  * Success discards old queued/partial PCM and decoder history; failure keeps
