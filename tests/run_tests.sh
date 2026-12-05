@@ -48,7 +48,7 @@ sh tests/test_timezone_setup.sh
 sh tests/test_pycache_untracked.sh
 python3 tests/test_pr244_review_contract.py
 python3 tests/test_pr245_review_contract.py
-make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-agt build/test-bt-gadget build/test-bt-spp-liveness build/test-bt-wall-clock build/test-bt-pairing-events build/test-factory-reset
+make build/test-network-health build/test-adapter-client-events build/test-gateway-probe build/test-networkd-health build/test-networkd-health-lidar build/test-networkd-scan-security build/test-networkd-ap-scan build/test-nl80211-scan-transport build/test-bt-mgmt-events build/test-bt-agt build/test-bt-gadget build/test-bt-spp-liveness build/test-bt-wall-clock build/test-bt-pairing-events build/test-factory-reset
 ./build/test-networkd-scan-security
 ./build/test-networkd-ap-scan
 ./build/test-nl80211-scan-transport
@@ -161,6 +161,8 @@ make build/test-sound-store build/test-event-sound
 ./build/test-dnd-audio
 ./build/test-cue-rate-limit
 ./build/test-audiod-review
+make build/test-audiod-lidar
+./build/test-audiod-lidar
 ./build/test-led-night-review
 ./build/test-button-settings
 ./build/test-alarm-time-consistency
@@ -192,12 +194,16 @@ make build/libreecho-timerd build/libreecho-watchdogd
 python3 tests/test_watchdog_timer_recovery.py
 python3 tests/test_install_completeness.py
 python3 tests/test_watchdog_build_contract.py
+python3 tests/test_target_build_switch.py
 make build/test-wake-decode
 ./build/test-wake-decode
 make build/test-wake-model
 ./build/test-wake-model
 make build/test-voice-clip-store
 ./build/test-voice-clip-store
+make build/test-config-import-radio build/test-config-import-radio-lidar
+./build/test-config-import-radio
+./build/test-config-import-radio-lidar
 make build/test-wake-health build/test-wake-health-api
 ./build/test-wake-health
 ./build/test-wake-health-api
@@ -324,6 +330,7 @@ sh tests/test_feature_batch_noise_heartbeat.sh
 node tests/test_feature_batch_ui.js
 node tests/test_theme_ui.js
 node tests/test_i18n_ui.js
+node tests/test_radio_personality_ui.js
 sh tests/test_feature_batch_build.sh
 sh tests/test_radio_icy_metadata.sh
 HELIX_OBJS="build/helix-aac/aacdec.o build/helix-aac/aactabs.o build/helix-aac/bitstream.o build/helix-aac/buffers.o build/helix-aac/dct4.o build/helix-aac/decelmnt.o build/helix-aac/dequant.o build/helix-aac/fft.o build/helix-aac/filefmt.o build/helix-aac/huffmanaac.o build/helix-aac/hufftabs.o build/helix-aac/imdct.o build/helix-aac/noiseless.o build/helix-aac/pns.o build/helix-aac/sbr.o build/helix-aac/sbrfft.o build/helix-aac/sbrfreq.o build/helix-aac/sbrhfadj.o build/helix-aac/sbrhfgen.o build/helix-aac/sbrhuff.o build/helix-aac/sbrimdct.o build/helix-aac/sbrmath.o build/helix-aac/sbrqmf.o build/helix-aac/sbrside.o build/helix-aac/sbrtabs.o build/helix-aac/stproc.o build/helix-aac/tns.o build/helix-aac/trigtabs.o"
@@ -375,6 +382,22 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -lm -o build/test-micd
 ./build/test-micd
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_audio_profile.c \
+    -o build/test-audio-profile
+./build/test-audio-profile
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_audio_profile_lidar.c \
+    -o build/test-audio-profile-lidar
+./build/test-audio-profile-lidar
+# The Lidar path: 8-channel S32 capture, capture_roles lane mapping, the
+# separate 48 kHz AEC reference, and the MT8163 passthrough relay.
+cc -D_POSIX_C_SOURCE=200809L -DLE_MICD_TARGET -std=c99 -Wall -Wextra \
+    -Wpedantic -Werror -Isrc -Isrc/adapter tests/test_micd_lidar.c \
+    src/adapter/targets/lidar/micd.c src/adapter/mic_beamformer.c \
+    src/adapter/voice_dsp.c src/adapter/adapter_server.c src/log.c \
+    -lm -o build/test-micd-lidar
+./build/test-micd-lidar
 sh tests/test_waked_init_model.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_voice_dsp.c src/adapter/voice_dsp.c \

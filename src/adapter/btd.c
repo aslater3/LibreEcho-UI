@@ -14,6 +14,9 @@
 #include "adapter.h"
 #include "log.h"
 #include "../timezone.h"
+#ifdef LE_BTD_TARGET
+#include "btd_target.h"
+#endif
 
 #include "bt_adv_proxy.h"
 #include "bt_mgmt_events.h"
@@ -516,6 +519,30 @@ static int wmt_present(void)
 static int hci_present(void)
 {
     return access(HCI_DEVICE, F_OK) == 0;
+}
+
+#ifdef LE_BTD_TARGET
+int le_btd_hci_present(void)
+{
+    return hci_present();
+}
+
+void le_btd_mark_activation_attempted(struct bt_context *context)
+{
+    context->activation_attempted = 1;
+}
+#endif
+
+/* A failed explicit activation must not block the owner's retry.  The Lidar
+ * transport clears the one-shot flag; the WMT path keeps its historic
+ * behaviour, so radar and biscuit are unchanged. */
+static void release_activation(struct bt_context *context)
+{
+#ifdef LE_BTD_TARGET
+    context->activation_attempted = 0;
+#else
+    (void)context;
+#endif
 }
 
 static void set_controller_ready(int ready)
@@ -1673,6 +1700,15 @@ static int set_powered(struct bt_context *context, int enabled)
     return result;
 }
 
+#ifdef LE_BTD_TARGET
+int le_btd_power_on(struct bt_context *context)
+{
+    if (set_powered(context, 1) != 0 || wait_for_controller_info(context) != 0)
+        return -1;
+    return 0;
+}
+#endif
+
 static int enable_link_security(struct bt_context *context)
 {
     uint8_t enabled = 1;
@@ -1734,8 +1770,12 @@ static int status_json(struct bt_context *context, char *data, size_t size)
         (void)refresh_info(context);
     refresh_connected_rssi(context);
     json_escape(context->local_name, local_name, sizeof(local_name));
+#ifdef LE_BTD_TARGET
+    available = le_btd_target_transport_ready() && context->mgmt_fd >= 0;
+#else
     available = wmt_present() && access(BT_DEVICE, F_OK) == 0 &&
                 hci_present() && context->mgmt_fd >= 0;
+#endif
     if (context->profiles_opened) {
         sdp = le_profile_registered_sdp(&context->profiles);
         a2dp = le_profile_registered_a2dp_sink(&context->profiles);
@@ -1756,7 +1796,11 @@ static int status_json(struct bt_context *context, char *data, size_t size)
     if (append_text(data, size, &used,
                     "{\"state\":\"%s\",\"available\":%s,"
                     "\"enabled\":%s,\"activation_attempted\":%s,"
+#ifdef LE_BTD_TARGET
+                    "\"transport\":\"%s\",\"hci\":\"%s\","
+#else
                     "\"transport\":\"mt8163-btif-hci\",\"hci\":\"%s\","
+#endif
                     "\"last_error\":\"%s\","
                     "\"last_disconnect_reason\":\"%s\","
                     "\"last_connect_failed_status\":\"%s\","
@@ -1774,6 +1818,9 @@ static int status_json(struct bt_context *context, char *data, size_t size)
                     available ? "ready" : "unavailable",
                     available ? "true" : "false", context->enabled ? "true" : "false",
                     context->activation_attempted ? "true" : "false",
+#ifdef LE_BTD_TARGET
+                    le_btd_target_transport_name(),
+#endif
                     context->enabled ? "hci0" : "none", context->last_error,
                     context->last_disconnect_reason,
                     context->last_connect_failed_status,
@@ -2164,6 +2211,7 @@ static int handle_request(struct bt_context *context, char *message,
         return le_adapter_respond_ok(response, response_size, id, data);
     }
     if (!strcmp(command, "set_enabled")) {
+#ifndef LE_BTD_TARGET
         static const char *const configure[] = {
             CONFIGURE_HELPER, "--device", WMT_DEVICE, "--firmware-dir",
             FIRMWARE_DIR, NULL
@@ -2172,6 +2220,7 @@ static int handle_request(struct bt_context *context, char *message,
             BT_ON_HELPER, "--device", WMT_DEVICE,
             "--execute-bt-only-once", NULL
         };
+#endif
         int enabled;
         if (json_integer(args, "enabled", &enabled) != 0) {
             const char *p = json_value(args, "enabled");
@@ -2191,9 +2240,15 @@ static int handle_request(struct bt_context *context, char *message,
             return le_adapter_respond_ok(response, response_size, id,
                                          "{\"enabled\":false}");
         }
+#ifdef LE_BTD_TARGET
+        if (!le_btd_target_transport_ready())
+            return le_adapter_respond_err(response, response_size, id,
+                                           "Bluetooth controller is unavailable");
+#else
         if (!wmt_present())
             return le_adapter_respond_err(response, response_size, id,
                                            "MT8163 WMT device is unavailable");
+#endif
         if (context->enabled) {
             uint8_t io_capability = MGMT_IO_CAP_DISPLAY_YES_NO;
 
@@ -2234,15 +2289,32 @@ static int handle_request(struct bt_context *context, char *message,
                                            "activation already attempted; reboot before retry");
         context->activation_attempted = 1;
         le_log_info("btd: explicit Bluetooth activation requested");
+#ifdef LE_BTD_TARGET
+        if (le_btd_target_prepare_activation(context) != 0) {
+            snprintf(context->last_error, sizeof(context->last_error),
+                     "Bluetooth activation preparation failed");
+            release_activation(context);
+            return le_adapter_respond_err(response, response_size, id,
+                                           context->last_error);
+        }
+        /* The transport either prepared BTIF or registered hci0 directly; the
+         * supported Linux 6.1 management SET_POWERED command performs the HCI
+         * open transition.  Do not use the obsolete HCIDEVUP ioctl here: this
+         * target's HCI raw socket does not implement that legacy command and
+         * returns ENOTTY, leaving the controller down before the first MGMT
+         * write. */
+#else
         if (run_helper(CONFIGURE_HELPER, "wmt_configure", configure) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "wmt_configure failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
         if (run_helper(BT_ON_HELPER, "wmt_bt_on", bt_on) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "wmt_bt_on failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
@@ -2251,10 +2323,12 @@ static int handle_request(struct bt_context *context, char *message,
          * the obsolete HCIDEVUP ioctl here: this target's HCI raw socket does
          * not implement that legacy command and returns ENOTTY, leaving the
          * virtual controller down before the first MGMT write. */
+#endif
         if (set_powered(context, 1) != 0 ||
             wait_for_controller_info(context) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 power-on failed");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
@@ -2264,6 +2338,7 @@ static int handle_request(struct bt_context *context, char *message,
                 (void)set_powered(context, 0);
                 context->enabled = 0;
                 context->capability_ready = 0;
+                release_activation(context);
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
@@ -2271,6 +2346,7 @@ static int handle_request(struct bt_context *context, char *message,
                 (void)set_powered(context, 0);
                 context->enabled = 0;
                 context->capability_ready = 0;
+                release_activation(context);
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
@@ -2281,6 +2357,7 @@ static int handle_request(struct bt_context *context, char *message,
                 context->capability_ready = 0;
                 snprintf(context->last_error, sizeof(context->last_error),
                          "hci0 IO capability could not be configured");
+                release_activation(context);
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
@@ -2294,12 +2371,14 @@ static int handle_request(struct bt_context *context, char *message,
         if (set_controller_setting(context, MGMT_OP_SET_BONDABLE, 1) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 bondable mode could not be enabled");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
         if (set_connectable_on_power(context) != 0) {
             snprintf(context->last_error, sizeof(context->last_error),
                      "hci0 connectable mode could not be enabled");
+            release_activation(context);
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
@@ -2710,6 +2789,12 @@ int main(int argc, char **argv)
     }
     if (access(HCI_DEVICE, F_OK) == 0 && refresh_info(&context) != 0)
         le_log_warn("btd: controller not ready; activation remains available");
+#ifdef LE_BTD_TARGET
+    /* A transport that registers hci0 powered down powers it here instead of
+     * waiting for the UI to ask.  A failure leaves the explicit enable path
+     * available. */
+    (void)le_btd_target_bring_up(&context);
+#endif
     if (context.enabled && !context.capability_ready) {
         uint8_t io_capability = MGMT_IO_CAP_DISPLAY_YES_NO;
 
