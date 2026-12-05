@@ -192,6 +192,7 @@ make build/libreecho-timerd build/libreecho-watchdogd
 python3 tests/test_watchdog_timer_recovery.py
 python3 tests/test_install_completeness.py
 python3 tests/test_watchdog_build_contract.py
+python3 tests/test_target_build_switch.py
 make build/test-wake-decode
 ./build/test-wake-decode
 make build/test-wake-model
@@ -375,6 +376,10 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -lm -o build/test-micd
 ./build/test-micd
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_audio_profile.c \
+    -o build/test-audio-profile
+./build/test-audio-profile
 sh tests/test_waked_init_model.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_voice_dsp.c src/adapter/voice_dsp.c \

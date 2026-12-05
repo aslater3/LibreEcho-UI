@@ -16,9 +16,13 @@
 
 #include "adapter.h"
 #include "event_sound.h"
+#include "audio_profile.h"
 #include "log.h"
 #include "owner_eq.h"
 #include "sleep_generator.h"
+#ifdef LE_AUDIOD_TARGET
+#include "audiod_target.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -111,6 +115,11 @@ struct snd_ctl_elem_info {
     union {
         struct { long min, max, step; } integer;
         struct { long long min, max, step; } integer64;
+#ifdef LE_AUDIOD_TARGET
+        /* The kernel selects the item to name through `item` and returns its
+         * text in `name`. */
+        struct { unsigned int items, item; char name[64]; } enumerated;
+#endif
         unsigned char reserved[128];
     } value;
     unsigned char reserved[64];
@@ -221,6 +230,8 @@ static volatile sig_atomic_t g_sleep_stop;
 /* Raised by SIGTERM in a sample child: finish on a faded chunk and exit. */
 static volatile sig_atomic_t g_sample_stop;
 
+static struct le_audio_profile audio_profile;
+
 struct audio_control {
     int found;
     int writable;
@@ -240,6 +251,9 @@ struct audio_hw {
     struct audio_control capture;
     struct audio_control capture_switch;
     struct audio_control amplifier_switch;
+#ifdef LE_AUDIOD_TARGET
+    struct audio_control output_route;
+#endif
     int have_card_info;
     int output_available;
     int volume;
@@ -773,6 +787,12 @@ static int enumerate_controls(struct audio_hw *audio)
             select_control(&audio->amplifier_switch, &ids[i], &info);
             continue;
         }
+#ifdef LE_AUDIOD_TARGET
+        if (le_audiod_target_claim_control(audio, &audio_profile,
+                                           (const char *)ids[i].name,
+                                           &ids[i], &info))
+            continue;
+#endif
         if (info.type != SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
             info.type != SNDRV_CTL_ELEM_TYPE_INTEGER &&
             info.type != SNDRV_CTL_ELEM_TYPE_INTEGER64)
@@ -911,6 +931,138 @@ static int write_switch_control(const struct audio_hw *audio,
         elem.value.integer.value[i] = value;
     return ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &elem) < 0 ? -1 : 0;
 }
+
+#ifdef LE_AUDIOD_TARGET
+/* Write the same raw value to every channel of an integer, boolean or
+ * enumerated control.  Percentages are the wrong unit for a driver gain or an
+ * enum item, and amixer is not part of this image. */
+static int write_raw_control(const struct audio_hw *audio,
+                             const struct audio_control *control,
+                             long long value)
+{
+    struct snd_ctl_elem_value elem;
+    unsigned int i;
+
+    if (!control->found || !control->writable || audio->ctl_fd < 0)
+        return -1;
+    memset(&elem, 0, sizeof(elem));
+    elem.id = control->id;
+    if (control->info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64) {
+        for (i = 0; i < control->info.count && i < 64; ++i)
+            elem.value.integer64.value[i] = value;
+    } else if (control->info.type == SNDRV_CTL_ELEM_TYPE_INTEGER ||
+               control->info.type == SNDRV_CTL_ELEM_TYPE_BOOLEAN) {
+        for (i = 0; i < control->info.count && i < 128; ++i)
+            elem.value.integer.value[i] = (long)value;
+    } else if (control->info.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED) {
+        for (i = 0; i < control->info.count && i < 128; ++i)
+            elem.value.enumerated.item[i] = (unsigned int)value;
+    } else {
+        return -1;
+    }
+    return ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &elem) < 0 ? -1 : 0;
+}
+
+/* Map a name to the enumerated item index that ELEM_WRITE expects.  The
+ * machine driver names the item but the ioctl takes the index, and the index
+ * is not a stable ABI, so read the item names back. */
+static int enum_item_index(const struct audio_hw *audio,
+                           const struct audio_control *control,
+                           const char *name)
+{
+    struct snd_ctl_elem_info info;
+    unsigned int item;
+
+    if (!control->found || audio->ctl_fd < 0 || !name || !*name ||
+        control->info.type != SNDRV_CTL_ELEM_TYPE_ENUMERATED)
+        return -1;
+    for (item = 0; item < control->info.value.enumerated.items; ++item) {
+        memset(&info, 0, sizeof(info));
+        info.id = control->id;
+        info.value.enumerated.item = item;
+        if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info) < 0)
+            return -1;
+        if (info.value.enumerated.item == item &&
+            !strcmp(info.value.enumerated.name, name))
+            return (int)item;
+    }
+    return -1;
+}
+
+void le_audiod_claim_control(struct audio_hw *audio,
+                             enum le_audiod_control_slot slot,
+                             const struct snd_ctl_elem_id *id,
+                             const struct snd_ctl_elem_info *info)
+{
+    struct audio_control *control =
+        slot == LE_AUDIOD_CONTROL_OUTPUT_ROUTE ? &audio->output_route
+                                               : &audio->amplifier_switch;
+
+    select_control(control, id, info);
+}
+
+int le_audiod_write_control(struct audio_hw *audio, const char *name,
+                            const char *value)
+{
+    struct snd_ctl_elem_list list;
+    struct snd_ctl_elem_id *ids;
+    struct audio_control control;
+    unsigned int count;
+    unsigned int i;
+    int result = -1;
+
+    if (!audio || audio->ctl_fd < 0 || !name || !*name || !value)
+        return -1;
+    memset(&list, 0, sizeof(list));
+    if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list) < 0)
+        return -1;
+    count = list.count;
+    if (count == 0)
+        return -1;
+    if (count > LE_CONTROL_MAX)
+        count = LE_CONTROL_MAX;
+    ids = calloc(count, sizeof(*ids));
+    if (!ids)
+        return -1;
+    memset(&list, 0, sizeof(list));
+    list.space = count;
+    list.pids = ids;
+    if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_LIST, &list) < 0) {
+        free(ids);
+        return -1;
+    }
+    for (i = 0; i < list.used && i < count; ++i) {
+        struct snd_ctl_elem_info info;
+
+        if (strcmp((const char *)ids[i].name, name))
+            continue;
+        memset(&info, 0, sizeof(info));
+        info.id = ids[i];
+        if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info) < 0)
+            break;
+        select_control(&control, &ids[i], &info);
+        if (!control.writable)
+            break;
+        if (info.type == SNDRV_CTL_ELEM_TYPE_ENUMERATED) {
+            int item = enum_item_index(audio, &control, value);
+
+            if (item >= 0)
+                result = write_raw_control(audio, &control, item);
+        } else {
+            char *end;
+            long long number;
+
+            errno = 0;
+            number = strtoll(value, &end, 10);
+            if (!errno && end != value && *end == '\0')
+                result = write_raw_control(audio, &control, number);
+        }
+        break;
+    }
+    free(ids);
+    return result;
+}
+#endif
 
 static int run_amixer(const struct audio_hw *audio, const char *name,
                       const char *value)
@@ -1102,7 +1254,8 @@ static int amplifier_active(const struct audio_hw *audio)
     if (read_control_value(audio, &audio->amplifier_switch, &value) == 0)
         return value != 0;
     (void)snprintf(status_path, sizeof(status_path),
-                   "/proc/asound/card%d/pcm23p/sub0/status", audio->card);
+                   "/proc/asound/card%d/pcm%dp/sub0/status", audio->card,
+                   audio_profile.playback_device);
     fd = open(status_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
@@ -1309,7 +1462,11 @@ static void audio_init(struct audio_hw *audio, int card)
     memset(audio, 0, sizeof(*audio));
     audio->card = card;
     audio->ctl_fd = -1;
+#ifdef LE_AUDIOD_TARGET
+    audio->volume = le_audiod_target_master_volume(&audio_profile);
+#else
     audio->volume = 50;
+#endif
     audio->gain = 65;
     audio->requested_volume = -1;
     audio->volume_guard_warned = 0;
@@ -1351,9 +1508,10 @@ static void audio_init(struct audio_hw *audio, int card)
     (void)snprintf(audio->system_audio_bus, sizeof(audio->system_audio_bus),
                    "%s", LE_SYSTEM_AUDIO_BUS);
     (void)snprintf(audio->ctl_path, sizeof(audio->ctl_path),
-                   "/dev/snd/controlC%d", card);
+                   "/dev/snd/controlC%d", audio_profile.playback_card);
     (void)snprintf(audio->pcm_path, sizeof(audio->pcm_path),
-                   "/dev/snd/pcmC%dD23p", card);
+                   "/dev/snd/pcmC%dD%dp", audio_profile.playback_card,
+                   audio_profile.playback_device);
 
     audio->ctl_fd = open(audio->ctl_path, O_RDWR | O_CLOEXEC);
     if (audio->ctl_fd < 0)
@@ -1366,6 +1524,10 @@ static void audio_init(struct audio_hw *audio, int card)
         return;
     audio->have_card_info = 1;
     (void)enumerate_controls(audio);
+#ifdef LE_AUDIOD_TARGET
+    /* A target codec may need extra mixer writes before the first playback. */
+    le_audiod_target_init_hardware(audio, &audio_profile);
+#endif
     refresh_state(audio);
     audio->amplifier_on = 0;
     /* Select without publishing: a pending AirPlay tombstone must be loaded
@@ -1850,7 +2012,6 @@ static int write_chirp_fd(int fd, double first_hz, double second_hz,
     size_t total = (size_t)LE_PCM_RATE * ms / 1000U;
     size_t done = 0;
     double phase = 0.0;
-
     while (done < total) {
         size_t frames = total - done < LE_TONE_CHUNK_FRAMES
                       ? total - done : LE_TONE_CHUNK_FRAMES;
@@ -3594,7 +3755,9 @@ int main(int argc, char **argv)
 {
     const char *socket_path = LE_DEFAULT_SOCKET;
     const char *system_bus = LE_SYSTEM_AUDIO_BUS;
+    const char *profile_path = NULL;
     int card = 0;
+    int card_set = 0;
     int foreground = 0;
     int listen_fd;
     int i;
@@ -3618,6 +3781,9 @@ int main(int argc, char **argv)
                 return EXIT_FAILURE;
             }
             card = (int)parsed;
+            card_set = 1;
+        } else if (!strcmp(argv[i], "--profile") && i + 1 < argc) {
+            profile_path = argv[++i];
         } else if (!strcmp(argv[i], "--system-bus") && i + 1 < argc) {
             system_bus = argv[++i];
         } else if (!strcmp(argv[i], "--foreground")) {
@@ -3631,6 +3797,19 @@ int main(int argc, char **argv)
         }
     }
     (void)foreground; /* daemonization is intentionally not implicit */
+    le_audio_profile_defaults(&audio_profile);
+    if (profile_path
+            ? le_audio_profile_read(profile_path, &audio_profile) < 0
+            : le_audio_profile_load(&audio_profile) < 0) {
+        le_log_warn("audiod: audio profile invalid; using MT8163 layout");
+        le_audio_profile_defaults(&audio_profile);
+    }
+    /* One card for every path: --card overrides the profile, and the control,
+     * PCM, amixer and /proc paths all read audio_profile.playback_card. */
+    if (card_set)
+        audio_profile.playback_card = card;
+    else
+        card = audio_profile.playback_card;
     le_log_info("audiod: starting (socket=%s, card=%d)", socket_path, card);
 
     memset(&action, 0, sizeof(action));
