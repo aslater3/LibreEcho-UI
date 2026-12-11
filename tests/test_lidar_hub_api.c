@@ -23,7 +23,26 @@
 static const char csrf[] =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static char root[] = "/tmp/libreecho-hub.XXXXXX";
-static char firmware[400], status_file[400];
+static char firmware[400], status_file[400], map_file[400], labels_file[400];
+
+static int count_text(const char *haystack, const char *needle)
+{
+    int n = 0;
+
+    for (; (haystack = strstr(haystack, needle)); haystack += strlen(needle)) n++;
+    return n;
+}
+
+static void read_text(const char *path, char *out, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    size_t n;
+
+    assert(f);
+    n = fread(out, 1, size - 1, f);
+    out[n] = 0;
+    fclose(f);
+}
 
 static void request(struct api_context *api, const char *method, const char *path,
                     const char *body, struct api_response *response)
@@ -169,6 +188,10 @@ int main(void)
     snprintf(status_file, sizeof(status_file), "%s/hub-status.json", root);
     setenv("LE_RADIO_FIRMWARE_DIR", firmware, 1);
     setenv("LE_HUB_STATUS", status_file, 1);
+    snprintf(map_file, sizeof(map_file), "%s/zigbee-map.json", root);
+    snprintf(labels_file, sizeof(labels_file), "%s/zigbee-labels.tsv", root);
+    setenv("LE_ZIGBEE_MAP", map_file, 1);
+    setenv("LE_ZIGBEE_LABELS", labels_file, 1);
     assert(le_backend_init(&backend, "mock", NULL, NULL, 7) == LE_OK);
     assert(api_init(&api, backend, 1, 0, NULL, NULL, csrf, config, NULL) == 0);
 
@@ -264,6 +287,16 @@ int main(void)
         assert(!strcmp(again.radio_setting, "zigbee"));
         assert(again.radio_zigbee_port == 7000);
     }
+    /* The saved configuration holds each radio key once. */
+    {
+        static char saved[16384];
+
+        read_text(config, saved, sizeof(saved));
+        assert(count_text(saved, "\"radio\":") == 1);
+        assert(count_text(saved, "\"radio_zigbee_port\":") == 1);
+        assert(json_valid_object(saved, strlen(saved)));
+        assert(!json_duplicate_key(saved, strlen(saved), "radio"));
+    }
 
     /* The stock backup can be downloaded chunk by chunk, byte for byte. */
     for (got = 0; got < size;) {
@@ -297,7 +330,111 @@ int main(void)
     request(&api, "GET", "/api/v1/radio", NULL, &r);
     assert(strstr(r.body, "\"status\":null"));
 
+    /* Zigbee map: null until the bridge writes one, and null again for a
+     * damaged file; a valid map passes through with the owner's labels. */
+    request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+    assert(r.status == 200 && strstr(r.body, "\"map\":null,\"map_age\":-1,\"labels\":{}"));
+    write_file(map_file, "{\"nodes\":[", 10);
+    request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+    assert(r.status == 200 && strstr(r.body, "\"map\":null"));
+    {
+        static const char map[] =
+            "{\"format\":1,\"nodes\":[{\"nwk\":\"0x0000\",\"type\":\"coordinator\"}],"
+            "\"links\":[]}\n";
+        write_file(map_file, map, sizeof(map) - 1);
+    }
+    request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+    assert(strstr(r.body, "\"map\":{\"format\":1,\"nodes\":[{\"nwk\":\"0x0000\""));
+    assert(strstr(r.body, "\"links\":[]},\"map_age\":0,\"labels\":{}}") ||
+           strstr(r.body, "\"links\":[]},\"map_age\":1,\"labels\":{}}"));
+    assert(json_valid_object(r.body, r.length));
+    request(&api, "POST", "/api/v1/radio/zigbee-map", "{}", &r);
+    assert(r.status == 405);
+
+    /* Labels: set (IEEE normalised to lower case), rename, remove. */
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"00:1E:5E:09:02:31:F4:E4\",\"label\":\"Small Lamp\"}", &r);
+    assert(r.status == 200);
+    assert(strstr(r.body, "\"labels\":{\"00:1e:5e:09:02:31:f4:e4\":\"Small Lamp\"}"));
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"aa:bb:cc:dd:ee:ff:00:11\",\"label\":\"Hall sensor\"}", &r);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"00:1e:5e:09:02:31:f4:e4\",\"label\":\"Lamp\"}", &r);
+    assert(strstr(r.body, "{\"00:1e:5e:09:02:31:f4:e4\":\"Lamp\","
+                          "\"aa:bb:cc:dd:ee:ff:00:11\":\"Hall sensor\"}"));
+    assert(!stat(labels_file, &st) && (st.st_mode & 0777) == 0600);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"00:1e:5e:09:02:31:f4:e4\",\"label\":\"\"}", &r);
+    assert(r.status == 200 && strstr(r.body, "\"labels\":{\"aa:bb:cc:dd:ee:ff:00:11\":\"Hall sensor\"}"));
+    /* Bad addresses and labels are refused and change nothing. */
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"aa:bb:cc:dd:ee:ff:00\",\"label\":\"x\"}", &r);
+    assert(r.status == 400);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"aa-bb-cc-dd-ee-ff-00-11\",\"label\":\"x\"}", &r);
+    assert(r.status == 400);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"aa:bb:cc:dd:ee:ff:00:11\",\"label\":\"a\\\"b\"}", &r);
+    assert(r.status == 400);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"aa:bb:cc:dd:ee:ff:00:11\",\"label\":\"tab\\there\"}", &r);
+    assert(r.status == 400);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels",
+            "{\"ieee\":\"aa:bb:cc:dd:ee:ff:00:11\","
+            "\"label\":\"123456789012345678901234567890123\"}", &r);
+    assert(r.status == 400);
+    request(&api, "PUT", "/api/v1/radio/zigbee-labels", "{\"ieee\":\"aa:bb:cc:dd:ee:ff:00:11\"}", &r);
+    assert(r.status == 400);
+    request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+    assert(strstr(r.body, "\"labels\":{\"aa:bb:cc:dd:ee:ff:00:11\":\"Hall sensor\"}"));
+    /* A hand-edited file: invalid lines are skipped, not passed through. */
+    {
+        static const char tsv[] =
+            "aa:bb:cc:dd:ee:ff:00:11\tHall sensor\n"
+            "not-an-address\tx\n"
+            "11:22:33:44:55:66:77:88\tbad\"quote\n"
+            "11:22:33:44:55:66:77:99\n"
+            "11:22:33:44:55:66:77:aa\tKitchen\r\n";
+        write_file(labels_file, tsv, sizeof(tsv) - 1);
+    }
+    request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+    assert(strstr(r.body, "\"labels\":{\"aa:bb:cc:dd:ee:ff:00:11\":\"Hall sensor\","
+                          "\"11:22:33:44:55:66:77:aa\":\"Kitchen\"}"));
+    assert(json_valid_object(r.body, r.length));
+    /* At most 128 labels. */
+    {
+        int i;
+        char body[160];
+
+        for (i = 0; i < 128; i++) {
+            snprintf(body, sizeof(body),
+                     "{\"ieee\":\"00:00:00:00:00:00:%02x:%02x\",\"label\":\"n%d\"}", i / 256, i % 256, i);
+            request(&api, "PUT", "/api/v1/radio/zigbee-labels", body, &r);
+            assert(r.status == 200 || (i >= 126 && r.status == 409));
+        }
+        assert(r.status == 409);
+    }
+    /* The largest map the bridge can write still fits a response. */
+    {
+        static char big[100 * 1024];
+        size_t used = (size_t)snprintf(big, sizeof(big), "{\"nodes\":\"");
+
+        memset(big + used, 'x', sizeof(big) - used - 3);
+        memcpy(big + sizeof(big) - 3, "\"}\n", 3);
+        write_file(map_file, big, sizeof(big));
+        request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+        assert(r.status == 200 && json_valid_object(r.body, r.length));
+        assert(strstr(r.body, "\"map\":{\"nodes\""));
+        write_file(map_file, big, sizeof(big));
+        {
+            FILE *f = fopen(map_file, "ab");
+            assert(f && fputc(' ', f) != EOF && fclose(f) == 0);
+        }
+        request(&api, "GET", "/api/v1/radio/zigbee-map", NULL, &r);
+        assert(r.status == 200 && strstr(r.body, "\"map\":null"));
+    }
+
     le_backend_destroy(backend);
-    puts("smart home hub api: upload, validation, backup safety and status: ok");
+    puts("smart home hub api: upload, validation, backup safety, status and zigbee map: ok");
     return 0;
 }
