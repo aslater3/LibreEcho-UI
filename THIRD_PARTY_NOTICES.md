@@ -97,8 +97,14 @@ build, but are not vendored as source in this repository's current `main` tree:
 - **SpeexDSP** — optional host/runtime dependency for AEC and resampling. Use
   the license and notices supplied by the installed or packaged SpeexDSP copy.
 - **sherpa-onnx and ONNX Runtime** — optional ARM32 inference build inputs for
-  the real STT/TTS/wake-word targets. Their source, binary, model, and license
-  obligations belong to the corresponding build/image release boundary.
+  the real STT/TTS targets, and the reference wake engine used by the host
+  voice-e2e harness. Their source, binary, model, and license obligations
+  belong to the corresponding build/image release boundary.
+- **ExecuTorch, XNNPACK, pthreadpool, cpuinfo and FlatCC** — ARM32 build inputs
+  for the device wake-word daemon (`libreecho-waked`), which links them
+  statically together with the openWakeWord feature programs. Their source,
+  binary, model, and license obligations belong to the corresponding
+  build/image release boundary.
 - **Wyoming services/protocol** — an external integration used by custom and
   Home Assistant speech modes. See the links in
   [`docs/HOME_ASSISTANT_VOICE.md`](docs/HOME_ASSISTANT_VOICE.md).
