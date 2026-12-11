@@ -43,6 +43,11 @@
 #define WAKE_ACCEPT_THRESHOLD 0.55f
 /* The classifier of a model folder: the one file a second word needs. */
 #define WAKE_CLASSIFIER_FILE "alexa_v0.1.onnx"
+/* Reported in the startup line; the device build links ExecuTorch, the host
+ * voice-e2e harness links the ONNX Runtime reference engine. */
+#ifndef LE_WAKE_ENGINE_LABEL
+#define LE_WAKE_ENGINE_LABEL "openwakeword-onnx"
+#endif
 #define WAKE_SECOND_PATH_BYTES 1024U
 #define MAX_WAKE_SUBSCRIBERS 4U
 #define MAX_AUDIO_SUBSCRIBERS 2U
@@ -1052,7 +1057,7 @@ static int run_waked(const struct waked_config *config)
             "preroll=3 s, vad-floor=%u RMS, wake=%s)\n",
             config->vad_floor_rms,
 #ifdef LE_WAKE_ENGINE_ONNX
-            "openwakeword-onnx"
+            LE_WAKE_ENGINE_LABEL
 #else
             "disabled"
 #endif
