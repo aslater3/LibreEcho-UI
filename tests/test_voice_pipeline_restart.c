@@ -154,7 +154,9 @@ int main(void)
                  "local");
         unlink(c.config_path);
         write_init_script(LE_INIT_AGENTD, 1);
+        c.esphome_barge_in = 1;
         voice_transition_capture(&c);
+        c.esphome_barge_in = 0; /* proposed preference */
         voice_pipeline_restart_result = LE_OK;
         assert(apply_voice_pipeline_mode("local") == LE_BUSY);
         for (attempts = 0; attempts < 240; ++attempts) {
@@ -170,6 +172,7 @@ int main(void)
         (void)voice_pipeline_restart_advance(1);   /* the tick starts it */
         wait_for_restart();
         assert(!strcmp(voice_pipeline_restart_state(), "failed"));
+        assert(c.esphome_barge_in == 1);
         voice_pipeline_restart_result = LE_OK;
         unlink(c.config_path);
     }
