@@ -1052,6 +1052,18 @@ deepest cut, 16 ms added delay) that runs after echo cancellation; the wake
 word keeps hearing the unsuppressed audio. Changing it restarts the voice
 pipeline like the other listening fields.
 
+`listening.esphome_barge_in` is a boolean, off by default. When enabled,
+recognition of the active local wake word during an ESPHome pipeline reply
+cancels the reply and starts a new request using bounded buffered microphone
+audio. It does not interrupt standalone announcements, and does not apply to
+server-side wake detection or Local/Custom mode. Hardware microphone privacy
+continues to gate capture. Automatic restart requires RUN_END and a 200 ms
+quiet interval within the 1500 ms cancellation guard. If RUN_END is missing,
+the interval cannot finish in time, or a different voice event follows RUN_END,
+the pending request is discarded; the user can wake the device again. ESPHome
+voice events have no run identifiers, so this is a bounded safeguard, not a
+protocol guarantee against arbitrarily delayed events.
+
 #### PUT /api/v1/voice-pipeline
 
 Updates the pipeline mode and optional Wyoming settings. The listening fields
@@ -1066,6 +1078,11 @@ are writable here and are validated before any setting is committed:
   "noise_suppression": true
 }
 ```
+
+The optional top-level boolean `esphome_barge_in` updates this preference.
+Omitting it preserves the saved value. It is persisted as `esphome_barge_in`
+in `web-config.json` and is included in configuration export/import. Saving
+uses the existing voice pipeline transition and rollback mechanism.
 
 Malformed or out-of-range listening fields return HTTP 400 and leave the
 previous configuration unchanged. The request requires `X-LibreEcho-CSRF`.

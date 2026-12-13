@@ -131,6 +131,8 @@ struct state {
  int set_sent_known[4],set_sent_value[4],reply_sent_known,reply_sent;
  char name[32],friendly[64],mac[18];unsigned char psk[32];int provisioned,plaintext,ha_selected,ready,owner,turn,muted,local_mute_gate,privacy,volume,output_muted,restore_volume,radio_state,active_wake,reply_volume,voice_open,server_wake,server_turn;
  uint64_t cancel_guard,control_retry;int control_fd;
+ uint64_t barge_sample,barge_release;
+ int barge_pending,barge_enabled;
  uint64_t now,server_retry,turn_deadline,turn_limit,last_audio_status,last_status_poll,wake_retry,mdns_retry,ring_first,ring_end,capture_next,timer_retry;
  int16_t ring[RING_SAMPLES];unsigned char mic_rx[24+2560];size_t mic_n;int mic_ack;
  /* Optional noise suppression on the speech sent to Home Assistant (#401), off unless web-config says voice_noise_suppression. It runs on every frame so the noise estimate is settled when a turn starts. */
@@ -392,7 +394,7 @@ static void duck_hold_tick(void){
 /* Derive the hold and level paths from the system bus directory. */
 static void duck_paths(void){const char *slash=strrchr(S.bus_path,'/');int dir=slash?(int)(slash-S.bus_path):0;S.duck_hold_path[0]=S.duck_volume_path[0]=0;
  if(!slash||dir>200)return;snprintf(S.duck_hold_path,sizeof S.duck_hold_path,"%.*s/duck.hold",dir,S.bus_path);snprintf(S.duck_volume_path,sizeof S.duck_volume_path,"%.*s/duck.volume",dir,S.bus_path);}
-static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;duck_release();if(notify)(void)announce_done(0);playback_stopped();esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=S.server_heard=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
+static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;S.barge_pending=0;duck_release();if(notify)(void)announce_done(0);playback_stopped();esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=S.server_heard=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
  /* A server-wake stream ends by timeout or HA error; retry after a second so a rejected run cannot spin. */
  if(server)S.server_retry=S.now+1000;
  /* One voice event per opened turn (wake, announcement or continued turn). */
@@ -405,11 +407,86 @@ static void cancel_turn(const char *reason){if(S.turn&&S.owner>=0){unsigned char
  * error flash, and the HA pipeline is told to stop so no reply follows. The
  * ESPHome voice events carry no run id, so a brief guard keeps a fresh wake
  * from adopting the stopped run's late events. */
-static void user_cancel(const char *source){if(!S.turn)return;fprintf(stderr,"esphomed: request cancelled (%s)\n",source);cancel_turn("cancelled");S.cancel_guard=S.now+1500;}
-/* A second wake word while HA is thinking cancels that request. Listening and
- * replying are left to the button, HA and the stop word: there the user's own
- * command or the reply's echo could re-trigger the word. */
-static void wake_detected(uint64_t sample){if(S.turn==3&&S.pipeline&&!S.announcement&&S.active_wake){user_cancel("wake word");return;}(void)voice_start(sample,0);}
+static void user_cancel(const char *source){S.barge_pending=0;if(!S.turn)return;fprintf(stderr,"esphomed: request cancelled (%s)\n",source);cancel_turn("cancelled");S.cancel_guard=S.now+1500;}
+/* Opt-in wake-word interruption during a native ESPHome reply. The existing
+ * cancel guard bounds how long a new request may wait for the old RUN_END. */
+static void wake_detected(uint64_t sample){
+ if(S.barge_pending)return;
+
+ if(S.barge_enabled&&S.turn==4&&S.playing&&S.pipeline&&!S.announcement
+    &&!S.server_turn&&!S.server_wake
+    &&S.active_wake&&S.ha_selected&&S.owner>=0
+    &&!mic_muted()){
+
+  int ended=S.run_end;
+  user_cancel("barge-in");
+  S.barge_release=ended?S.now+200:0;
+  S.barge_sample=sample;
+  S.barge_pending=1;
+
+  fprintf(stderr,"esphomed: barge-in queued\n");
+  return;
+ }
+
+ if(S.turn==3&&S.pipeline&&!S.announcement&&S.active_wake){
+  user_cancel("wake word");
+  return;
+ }
+
+ (void)voice_start(sample,0);
+}
+
+static void privacy_poll(void);
+
+static void barge_in_tick(void){
+ uint64_t from;
+
+ if(!S.barge_pending)return;
+
+ if(!S.barge_enabled||S.turn||S.owner<0||!S.ha_selected||!S.active_wake
+    ||S.server_wake||mic_muted()){
+  S.barge_pending=0;
+  fprintf(stderr,"esphomed: barge-in discarded\n");
+  return;
+ }
+
+ /* Never restart buffered speech merely because the cancel guard expired.
+  * There are no run identifiers on ESPHome voice events. Require RUN_END
+  * and a quiet interval, within the original bounded cancellation window. */
+ if(S.now>=S.cancel_guard){
+  S.barge_pending=0;
+  fprintf(stderr,"esphomed: barge-in expired before safe restart\n");
+  return;
+ }
+ if(!S.barge_release||S.now<S.barge_release)return;
+
+ /* Refresh hardware privacy before restarting capture. */
+ privacy_poll();
+ if(mic_muted()){
+  S.barge_pending=0;
+  fprintf(stderr,"esphomed: barge-in blocked by microphone privacy\n");
+  return;
+ }
+
+ from=S.barge_sample>3200?S.barge_sample-3200:0;
+
+ if(!S.ring_end||from<S.ring_first||S.barge_sample>S.ring_end){
+  S.barge_pending=0;
+  fprintf(stderr,"esphomed: barge-in audio unavailable\n");
+  return;
+ }
+
+ S.barge_pending=0;
+ uint64_t guard=S.cancel_guard;
+ S.cancel_guard=S.now;
+
+ if(voice_start(S.barge_sample,0)==0)
+  fprintf(stderr,"esphomed: barge-in restarted\n");
+ else {
+  S.cancel_guard=guard;
+  fprintf(stderr,"esphomed: barge-in restart failed\n");
+ }
+}
 /* Server-wake streaming ends with a stop request, never the on-device end-of-speech path. */
 static void stop_capture(const char *reason){if(S.server_turn)cancel_turn(reason);else capture_end();}
 static void client_close(unsigned i){struct client *c=&S.clients[i];if(c->fd>=0)close(c->fd);c->fd=-1;le_ble_proxy_close(&B,(int)i);if(S.owner==(int)i){cancel_turn("disconnected");S.owner=-1;timer_owner_end();}en_free(&c->noise);memset(c,0,sizeof *c);c->fd=-1;status_write();}
@@ -565,7 +642,21 @@ static int provision(struct client *c,const void *p,size_t n){struct ep_reader r
  struct ep_writer w={b,sizeof b,0,0};ep_uint(&w,1,ok);int rc=send_writer(c,125,&w);mbedtls_platform_zeroize(key,sizeof key);mbedtls_platform_zeroize(base64,sizeof base64);if(ok){/* current encrypted session can read its ack; all sessions reconnect */for(unsigned i=0;i<CLIENTS;i++)if(S.clients[i].fd>=0)S.clients[i].closing=1;}return rc;
 }
 static int event_data(const void *p,size_t n,const char *name,char *out,size_t cap){struct ep_reader r;struct ep_field f;unsigned count=0;ep_reader_init(&r,p,n);out[0]=0;while(ep_next(&r,&f)>0)if(f.number==2&&f.wire==2){char k[64],v[1024];if(++count>32||valid_proto(f.data,f.length)||ep_get_text(f.data,f.length,1,k,sizeof k)||ep_get_text(f.data,f.length,2,v,sizeof v))return -1;if(!strcmp(k,name)){if(strlen(v)>=cap)return -1;memcpy(out,v,strlen(v)+1);return 1;}}return r.error?-1:0;}
-static void voice_event(const void *p,size_t n){unsigned event=(unsigned)ep_get_uint(p,n,1,0);char v[1024];if(!S.turn)return;
+static void voice_event(const void *p,size_t n){unsigned event=(unsigned)ep_get_uint(p,n,1,0);char v[1024];
+ if(!S.turn){
+  if(S.barge_pending){
+   if(event==2){
+    /* A repeated RUN_END also renews the quiet interval. */
+    S.barge_release=S.now+200;
+    fprintf(stderr,"esphomed: barge-in RUN_END received\n");
+   }else if(S.barge_release){
+    /* Events after RUN_END make the pending restart ambiguous. Discard it. */
+    S.barge_pending=0;
+    fprintf(stderr,"esphomed: barge-in discarded after late event\n");
+   }
+  }
+  return;
+ }
  if(event_data(p,n,"url",v,sizeof v)<0){cancel_turn("bad_event");return;}if(v[0])snprintf(S.tts_url,sizeof S.tts_url,"%s",v);
  /* Speech text (#398): STT_END carries the transcript, TTS_START the reply text. Published only with the owner setting. */
  if(S.speech_text&&(event==4||event==7)){char t[TEXT_VALUE_MAX];if(event_data(p,n,"text",t,sizeof t)>0)text_set(event==4?TEXT_TRANSCRIPT_KEY:TEXT_REPLY_KEY,t);}
@@ -694,11 +785,11 @@ static void client_tick(unsigned idx,short events){struct client *c=&S.clients[i
 }
 static uint32_t le32(const unsigned char *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
 static void ring_frame(const unsigned char *p){uint64_t first=le32(p+8)|((uint64_t)le32(p+12)<<32);unsigned count=le32(p+16);if(first>UINT64_MAX-count){cancel_turn("stream_error");return;}
- if(S.ring_end&&first!=S.ring_end){S.ring_first=S.ring_end=first;le_voice_ns_reset(&S.ns);if(S.turn==2)cancel_turn("stream_gap");}
+ if(S.ring_end&&first!=S.ring_end){S.barge_pending=0;S.ring_first=S.ring_end=first;le_voice_ns_reset(&S.ns);if(S.turn==2)cancel_turn("stream_gap");}
  if(!S.ring_end)S.ring_first=first;{int16_t pcm[1280];for(unsigned i=0;i<count;i++){unsigned char const *a=p+24+2*i;pcm[i]=(int16_t)((unsigned)a[0]|((unsigned)a[1]<<8));}if(S.noise_suppression)le_voice_ns_process(&S.ns,pcm,count);for(unsigned i=0;i<count;i++)S.ring[(first+i)%RING_SAMPLES]=pcm[i];}S.ring_end=first+count;if(S.ring_end-S.ring_first>RING_SAMPLES)S.ring_first=S.ring_end-RING_SAMPLES;
  level_frame(p+24,count);
 }
-static void stream_loss(struct io *j){io_close(j);if(j==&S.mic){S.mic_ack=0;S.mic_n=0;S.ring_first=S.ring_end=0;le_voice_ns_reset(&S.ns);}if(S.turn==1||S.turn==2)cancel_turn("stream_error");S.wake_retry=S.now+1000;}
+static void stream_loss(struct io *j){S.barge_pending=0;io_close(j);if(j==&S.mic){S.mic_ack=0;S.mic_n=0;S.ring_first=S.ring_end=0;le_voice_ns_reset(&S.ns);}if(S.turn==1||S.turn==2)cancel_turn("stream_error");S.wake_retry=S.now+1000;}
 static void stream_tick(struct io *j,int audio){if(j->fd<0)return;
  if(j->stage<3){int rc=io_tick(j);if(rc<0){stream_loss(j);return;}if(!rc)return;char *end=memchr(j->rx,'\n',j->rx_n);*end=0;int ok=0;if(json_get_bool(j->rx,"ok",&ok)<=0||!ok){stream_loss(j);return;}
  if(audio){char format[32];int rate,channels,header,indexed;if(json_get_string(j->rx,"format",format,sizeof format)<=0||strcmp(format,"pcm_s16_le")||json_get_int(j->rx,"sample_rate",&rate)<=0||rate!=16000||json_get_int(j->rx,"channels",&channels)<=0||channels!=1||json_get_int(j->rx,"frame_header_bytes",&header)<=0||header!=24||json_get_bool(j->rx,"sample_indexed",&indexed)<=0||!indexed){stream_loss(j);return;}}
@@ -809,6 +900,8 @@ static int load_configuration(void){S.mac_pending=0;char b[16384],key[45],mac[64
  {int room=0;(void)json_get_bool(b,"esphome_room_level_sensor",&room);S.room_level_sensor=room!=0;S.level_known=S.level_sent_ok=0;S.level_n=0;S.level_sum=0;}
  /* esphome_server_wake: Home Assistant runs wake detection on a continuous stream. Absent or invalid means off. */
  {int server=0;S.server_wake=json_get_bool(b,"esphome_server_wake",&server)>0&&server;}
+ /* Wake-word barge-in is opt-in. */
+ {int barge=0;S.barge_enabled=json_get_top_level_bool(b,strlen(b),"esphome_barge_in",&barge)>0&&barge;if(!S.barge_enabled)S.barge_pending=0;}
  /* HA ownership is what the web API persists: integrations bit 1 or the
   * home-assistant pipeline mode (api.c applies the same rule on load).
   * voice_assistant_mode is a legacy field the API never writes. */
@@ -875,7 +968,7 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
  if(S.now>=S.settings_poll+SETTINGS_POLL_MS){S.settings_poll=S.now;(void)job(S.led_path,"status","{}",10,0);(void)job(S.wake_path,"status","{}",11,0);(void)job(S.agent_path,"voice_history_generation","{}",HISTORY_GENERATION_KIND,0);}
  if(S.now>=S.last_status_poll+250){S.last_status_poll=S.now;privacy_poll();light_poll();(void)job(S.audio_path,"status","{}",1,0);(void)job(S.radio_path,"status","{}",2,0);}
  direction_tick();jobs_tick();ble_tick();led_tick();action_ring_tick();level_tick();if(S.now>=S.wake_retry){if(S.wake.fd<0)(void)io_open(&S.wake,S.wake_path,"subscribe","{}",0);if(S.mic.fd<0)(void)io_open(&S.mic,S.wake_path,"stream_audio","{}",0);S.wake_retry=S.now+1000;}
- stream_tick(&S.mic,1);stream_tick(&S.wake,0);control_tick();capture_tick();
+ stream_tick(&S.mic,1);stream_tick(&S.wake,0);control_tick();barge_in_tick();capture_tick();
  if(!S.turn&&S.owner>=0)(void)server_listen_start();
  duck_hold_tick();
  if(S.turn&&S.now>S.turn_deadline)cancel_turn("timeout");

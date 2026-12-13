@@ -394,6 +394,35 @@ curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" \
     --data '{"mode":"local","noise_suppression":false}' |
     jq -e '.data.listening.noise_suppression == false' >/dev/null
 jq -e '.voice_noise_suppression == false' "$CFG" >/dev/null
+# ESPHome wake-word barge-in: opt-in, boolean-only, persisted.
+curl -fsS "$URL/api/v1/voice-pipeline" |
+    jq -e '.data.listening.esphome_barge_in == false' >/dev/null
+jq -e '.esphome_barge_in == false' "$CFG" >/dev/null
+curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"mode":"local","esphome_barge_in":true}' |
+    jq -e '.ok and .data.listening.esphome_barge_in == true and
+           .data.listening.max_utterance_ms == 6000' >/dev/null
+jq -e '.esphome_barge_in == true' "$CFG" >/dev/null
+curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" \
+    -H 'Content-Type: application/json' --data '{"mode":"local"}' |
+    jq -e '.data.listening.esphome_barge_in == true' >/dev/null
+jq -e '.esphome_barge_in == true' "$CFG" >/dev/null
+for body in '{"mode":"local","esphome_barge_in":"true"}' \
+            '{"mode":"local","esphome_barge_in":1}' \
+            '{"mode":"local","esphome_barge_in":false,"esphome_barge_in":true}'; do
+    code=$(curl -sS -o /tmp/le-invalid-barge-in.out -w '%{http_code}' \
+        -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" \
+        -H 'Content-Type: application/json' --data "$body")
+    [ "$code" = 400 ] || { echo "esphome_barge_in accepted: $body" >&2; exit 1; }
+done
+curl -fsS "$URL/api/v1/voice-pipeline" |
+    jq -e '.data.listening.esphome_barge_in == true' >/dev/null
+curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" \
+    -H 'Content-Type: application/json' \
+    --data '{"mode":"local","esphome_barge_in":false}' |
+    jq -e '.data.listening.esphome_barge_in == false' >/dev/null
+jq -e '.esphome_barge_in == false' "$CFG" >/dev/null
 curl -fsS -X PUT "$URL/api/v1/voice-pipeline" -H "$CSRF" \
     -H 'Content-Type: application/json' \
     --data '{"mode":"custom","stt_wyoming_uri":"tcp://127.0.0.1:10300","stt_model":"whisper-small","tts_wyoming_uri":"tcp://127.0.0.1:10200","tts_voice":"en_GB-alan-medium"}' |

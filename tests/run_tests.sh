@@ -262,6 +262,7 @@ node tests/test_mute_lamp_ui.js
 node tests/test_reply_volume_ui.js
 node tests/test_eq_ui.js
 node tests/test_noise_suppression_ui.js
+node tests/test_barge_in_ui.js
 node tests/test_doa_ui.js
 python3 tests/test_issue_34.py
 python3 tests/test_issue_94.py
