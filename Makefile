@@ -707,6 +707,16 @@ $(BUILD)/test-wake-decode: tests/test_wake_decode.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
 		$^ -lpthread -lm -o $@
 
+$(BUILD)/test-wake-mel: tests/test_wake_mel.cpp src/adapter/wake_mel.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/adapter $< -o $@
+
+$(BUILD)/test-wake-classifier: tests/test_wake_classifier.cpp \
+	src/adapter/wake_classifier.cpp src/adapter/wake_classifier.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/adapter \
+		tests/test_wake_classifier.cpp src/adapter/wake_classifier.cpp -lm -o $@
+
 $(BUILD)/test-wake-model: tests/test_wake_model.c src/wake_model.c \
 	src/wake_model_store.c src/config_store.c src/json.c
 	@mkdir -p $(BUILD)
@@ -1070,30 +1080,38 @@ ESPEAK_SRC ?=
 FLITE_SRC ?=
 SPEEX_PREFIX ?=
 ARM_SPEEX_PREFIX ?=
-WAKE_ORT_BUILD ?= $(ORT_BUILD)
-WAKE_ORT_SOURCE ?=
+# The device wake detector (waked) runs openWakeWord on ExecuTorch with the
+# XNNPACK delegate.  WAKE_ET_PREFIX is a static ARM32 ExecuTorch install
+# (cmake --install); WAKE_PTE_DIR holds the exported feature programs
+# melspectrogram.pte and embedding.pte, which are linked into the binary.
+WAKE_ET_PREFIX ?=
+WAKE_PTE_DIR ?=
 WAKE_ARM_CXXFLAGS = -march=armv7-a -mfpu=neon-vfpv4 \
 	-mfloat-abi=hard -std=c++17 -O3 -ffunction-sections \
 	-fdata-sections -Wall -Wextra -Wpedantic -Werror \
-	-Isrc -Isrc/adapter -I$(WAKE_ORT_SOURCE)/include
-WAKE_ORT_ARCHIVES = \
-	$(WAKE_ORT_BUILD)/libonnxruntime_session.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_optimizer.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_providers.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_graph.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_framework.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_common.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_mlas.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_util.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_flatbuffers.a \
-	$(WAKE_ORT_BUILD)/libonnxruntime_lora.a \
-	$(WAKE_ORT_BUILD)/_deps/onnx-build/libonnx.a \
-	$(WAKE_ORT_BUILD)/_deps/onnx-build/libonnx_proto.a \
-	$(WAKE_ORT_BUILD)/_deps/protobuf-build/libprotobuf-lite.a \
-	$(WAKE_ORT_BUILD)/_deps/flatbuffers-build/libflatbuffers.a \
-	$(RE2_ARCHIVE)
-WAKE_ORT_ABSEIL = $$(find $(WAKE_ORT_BUILD)/_deps/abseil_cpp-build \
-	-name '*.a')
+	-Isrc -Isrc/adapter
+WAKE_ET_CXXFLAGS = $(WAKE_ARM_CXXFLAGS) -isystem $(WAKE_ET_PREFIX)/include \
+	-isystem $(WAKE_ET_PREFIX)/include/executorch/runtime/core/portable_type/c10 \
+	-DC10_USING_CUSTOM_GENERATED_MACROS
+# Both feature programs are lowered whole to XNNPACK, so no portable operator
+# kernels are linked.  The XNNPACK backend registers itself from a static
+# initializer that nothing references, so it must be linked whole.
+WAKE_ET_ARCHIVES = \
+	-Wl,--whole-archive $(WAKE_ET_PREFIX)/lib/libxnnpack_backend.a \
+	-Wl,--no-whole-archive \
+	$(WAKE_ET_PREFIX)/lib/libextension_module_static.a \
+	$(WAKE_ET_PREFIX)/lib/libextension_data_loader.a \
+	$(WAKE_ET_PREFIX)/lib/libextension_flat_tensor.a \
+	$(WAKE_ET_PREFIX)/lib/libextension_named_data_map.a \
+	$(WAKE_ET_PREFIX)/lib/libextension_tensor.a \
+	$(WAKE_ET_PREFIX)/lib/libexecutorch.a \
+	$(WAKE_ET_PREFIX)/lib/libexecutorch_core.a \
+	$(WAKE_ET_PREFIX)/lib/libextension_threadpool.a \
+	$(WAKE_ET_PREFIX)/lib/libXNNPACK.a \
+	$(WAKE_ET_PREFIX)/lib/libxnnpack-microkernels-prod.a \
+	$(WAKE_ET_PREFIX)/lib/libpthreadpool.a \
+	$(WAKE_ET_PREFIX)/lib/libcpuinfo.a \
+	$(WAKE_ET_PREFIX)/lib/libflatccrt.a
 ORT_ARCHIVES = \
 	$(ORT_BUILD)/libonnxruntime_session.a \
 	$(ORT_BUILD)/libonnxruntime_optimizer.a \
@@ -1466,20 +1484,34 @@ $(BUILD)/libreecho-waked-arm32: src/adapter/waked.c src/adapter/voice_aec.c \
 		$(filter %.c,$^) $(ARM_SPEEX_PREFIX)/lib/libspeexdsp.a \
 		-static -Wl,--gc-sections -lm -o $@
 
-$(BUILD)/wake_engine_onnx.arm.o: src/adapter/wake_engine_onnx.cpp
+$(BUILD)/wake_engine_executorch.arm.o: src/adapter/wake_engine_executorch.cpp
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)g++ $(WAKE_ET_CXXFLAGS) -c $< -o $@
+
+$(BUILD)/wake_classifier.arm.o: src/adapter/wake_classifier.cpp
 	@mkdir -p $(BUILD)
 	$(CROSS_COMPILE)g++ $(WAKE_ARM_CXXFLAGS) -c $< -o $@
+
+$(BUILD)/wake_features.arm.o: src/adapter/wake_features.S \
+		$(WAKE_PTE_DIR)/melspectrogram.pte $(WAKE_PTE_DIR)/embedding.pte
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)gcc -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
+		'-DWAKE_MEL_PTE="$(WAKE_PTE_DIR)/melspectrogram.pte"' \
+		'-DWAKE_EMBEDDING_PTE="$(WAKE_PTE_DIR)/embedding.pte"' \
+		-c $< -o $@
+
+WAKE_ENGINE_ARM_OBJECTS = $(BUILD)/wake_engine_executorch.arm.o \
+	$(BUILD)/wake_classifier.arm.o $(BUILD)/wake_features.arm.o
 
 $(BUILD)/test_wake_engine.arm.o: tests/test_wake_engine.cpp
 	@mkdir -p $(BUILD)
 	$(CROSS_COMPILE)g++ $(WAKE_ARM_CXXFLAGS) -c $< -o $@
 
-$(BUILD)/test-wake-engine-arm32: $(BUILD)/wake_engine_onnx.arm.o \
+$(BUILD)/test-wake-engine-arm32: $(WAKE_ENGINE_ARM_OBJECTS) \
 		$(BUILD)/test_wake_engine.arm.o
 	$(CROSS_COMPILE)g++ -march=armv7-a -mfpu=neon-vfpv4 \
 		-mfloat-abi=hard -static -static-libstdc++ -static-libgcc \
-		-Wl,--gc-sections -o $@ $^ -Wl,--start-group \
-		$(WAKE_ORT_ARCHIVES) $(WAKE_ORT_ABSEIL) -Wl,--end-group \
+		-Wl,--gc-sections -o $@ $^ $(WAKE_ET_ARCHIVES) \
 		-lpthread -ldl -lm
 
 $(BUILD)/wake-adapter-client-arm32: tests/wake_adapter_client.c \
@@ -1499,7 +1531,8 @@ $(BUILD)/stt-stream-file-client-arm32: tests/stt_stream_file_client.c
 $(BUILD)/%.wake.arm.o: src/adapter/%.c
 	@mkdir -p $(BUILD)
 	$(CROSS_COMPILE)$(CC) -D_POSIX_C_SOURCE=200809L \
-		-DLE_WAKE_ENGINE_ONNX -std=c99 -O3 -march=armv7-a \
+		-DLE_WAKE_ENGINE_ONNX \
+		'-DLE_WAKE_ENGINE_LABEL="openwakeword-executorch"' -std=c99 -O3 -march=armv7-a \
 		-mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections \
 		-fdata-sections -Wall -Wextra -Wpedantic -Werror \
 		-Isrc -Isrc/adapter -I$(ARM_SPEEX_PREFIX)/include \
@@ -1524,7 +1557,9 @@ $(BUILD)/wake_worker.wake.arm.o: src/adapter/wake_worker.h \
 	src/adapter/wake_engine.h
 $(BUILD)/wake_led.wake.arm.o: src/adapter/wake_led.h \
 	src/adapter/listening_ring.h
-$(BUILD)/wake_engine_onnx.arm.o: src/adapter/wake_engine.h
+$(BUILD)/wake_engine_executorch.arm.o: src/adapter/wake_engine.h \
+	src/adapter/wake_classifier.h src/adapter/wake_mel.h src/le_sha256.h
+$(BUILD)/wake_classifier.arm.o: src/adapter/wake_classifier.h
 
 $(BUILD)/log.wake.arm.o: src/log.c
 	@mkdir -p $(BUILD)
@@ -1576,15 +1611,62 @@ WAKE_DAEMON_ARM_OBJECTS = $(BUILD)/waked.wake.arm.o \
 	$(BUILD)/log.wake.arm.o \
 	$(BUILD)/json.wake.arm.o \
 	$(BUILD)/wake_model.wake.arm.o \
-	$(BUILD)/wake_engine_onnx.arm.o
+	$(WAKE_ENGINE_ARM_OBJECTS)
 
-$(BUILD)/libreecho-waked-onnx-arm32: $(WAKE_DAEMON_ARM_OBJECTS)
+$(BUILD)/libreecho-waked-executorch-arm32: $(WAKE_DAEMON_ARM_OBJECTS)
 	$(CROSS_COMPILE)g++ -march=armv7-a -mfpu=neon-vfpv4 \
 		-mfloat-abi=hard -static -static-libstdc++ -static-libgcc \
 		-Wl,--gc-sections -o $@ $^ \
 		$(ARM_SPEEX_PREFIX)/lib/libspeexdsp.a \
-		-Wl,--start-group $(WAKE_ORT_ARCHIVES) \
-		$(WAKE_ORT_ABSEIL) -Wl,--end-group -lpthread -ldl -lm
+		$(WAKE_ET_ARCHIVES) -lpthread -ldl -lm
+
+# Dual runtime. Platform supplies the same pinned TFLM inputs as #592; no
+# dependencies or models are fetched by this Makefile.
+WAKE_TFLM_INCLUDE ?=
+WAKE_TFLM_LIB ?=
+WAKE_TFLM_FRONTEND_LIB ?=
+
+$(BUILD)/wake_engine_mww.arm.o: src/adapter/wake_engine_mww.cpp src/adapter/wake_engine_mww.h src/adapter/wake_engine_mww_quantize.h src/wake_model_mww.h
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)g++ $(WAKE_ARM_CXXFLAGS) $(if $(strip $(WAKE_TFLM_INCLUDE)),-isystem $(WAKE_TFLM_INCLUDE)) -c $< -o $@
+
+$(BUILD)/wake_engine_et.dual.arm.o: src/adapter/wake_engine_executorch.cpp src/adapter/wake_engine_et_symbols.h src/adapter/wake_engine.h
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)g++ $(WAKE_ET_CXXFLAGS) -DLE_WAKE_DUAL_ENGINE -c $< -o $@
+
+$(BUILD)/%.dual.arm.o: src/adapter/%.c
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)$(CC) -D_POSIX_C_SOURCE=200809L -DLE_WAKE_ENGINE_ONNX -DLE_WAKE_DUAL_ENGINE -std=c99 -O3 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections -Wall -Wextra -Wpedantic -Werror -Isrc -Isrc/adapter -I$(ARM_SPEEX_PREFIX)/include -MMD -MP -c $< -o $@
+
+$(BUILD)/wake_model_mww.dual.arm.o: src/wake_model_mww.c src/wake_model_mww.h src/json.h
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O3 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections -Wall -Wextra -Wpedantic -Werror -Isrc -c $< -o $@
+
+WAKE_DUAL_ARM_OBJECTS = $(filter-out $(BUILD)/waked.wake.arm.o $(BUILD)/wake_worker.wake.arm.o $(BUILD)/wake_engine_executorch.arm.o,$(WAKE_DAEMON_ARM_OBJECTS)) \
+	$(BUILD)/waked.dual.arm.o $(BUILD)/wake_worker.dual.arm.o \
+	$(BUILD)/wake_engine_dual.dual.arm.o $(BUILD)/wake_engine_et.dual.arm.o \
+	$(BUILD)/wake_engine_mww.arm.o $(BUILD)/wake_model_mww.dual.arm.o
+
+$(BUILD)/libreecho-waked-dual-arm32: $(WAKE_DUAL_ARM_OBJECTS)
+	$(CROSS_COMPILE)g++ -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -static -static-libstdc++ -static-libgcc -Wl,--gc-sections -o $@ $^ $(ARM_SPEEX_PREFIX)/lib/libspeexdsp.a $(WAKE_ET_ARCHIVES) -Wl,--start-group $(WAKE_TFLM_LIB) $(WAKE_TFLM_FRONTEND_LIB) -Wl,--end-group -lpthread -ldl -lm
+
+$(BUILD)/test-wake-model-mww: tests/test_wake_model_mww.c src/wake_model_mww.c src/json.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc $^ -lm -o $@
+
+$(BUILD)/test-wake-engine-mww-quantize: tests/test_wake_engine_mww_quantize.cpp src/adapter/wake_engine_mww_quantize.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc $< -o $@
+
+$(BUILD)/test-wake-runtime-dual: tests/test_wake_runtime_dual.c src/adapter/waked.c src/adapter/wake_worker.c src/adapter/wake_engine_dual.c src/wake_model.c src/json.c src/adapter/adapter_server.c src/adapter/wake_arbiter.c src/peer_auth.c src/adapter/wake_led.c src/adapter/listening_ring.c src/adapter/adapter_client.c src/adapter/clap_detector.c src/adapter/smoke_alarm_detector.c src/adapter/voice_stream.c src/log.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_WAKE_ENGINE_ONNX -DLE_WAKE_DUAL_ENGINE -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Isrc -Isrc/adapter $(filter-out src/adapter/waked.c,$^) -lpthread -lm -o $@
+
+.PHONY: test-wake-runtime-dual
+test-wake-runtime-dual: $(BUILD)/test-wake-model-mww $(BUILD)/test-wake-engine-mww-quantize $(BUILD)/test-wake-runtime-dual
+	$(BUILD)/test-wake-runtime-dual
+	$(BUILD)/test-wake-model-mww
+	$(BUILD)/test-wake-engine-mww-quantize
 
 adapters: $(ADAPTER_TARGETS)
 
@@ -1679,7 +1761,7 @@ clean:
 		$(ADAPTER_TARGETS) \
 		$(WEB_TARGET) $(LOGD_TARGET)
 	rm -f $(BUILD)/libreecho-waked $(BUILD)/libreecho-waked-arm32 \
-		$(BUILD)/libreecho-waked-onnx-arm32 \
+		$(BUILD)/libreecho-waked-executorch-arm32 \
 		$(BUILD)/test-voice-aec $(BUILD)/test-voice-reference \
 		$(BUILD)/test-voice-aec-guard \
 		$(BUILD)/test-voice-ns $(BUILD)/test-voice-pipeline-noise \
@@ -1699,7 +1781,7 @@ clean:
 		$(BUILD)/test-auth-transport $(BUILD)/test-radiod-json \
 		$(BUILD)/test-radiod-mp3-frames \
 		$(BUILD)/test-http-worker-registry $(BUILD)/test-http-client-state \
-		$(BUILD)/test-wake-decode \
+		$(BUILD)/test-wake-decode $(BUILD)/test-wake-classifier \
 		$(BUILD)/test-wake-led $(BUILD)/test-clap-detector $(BUILD)/test-smoke-alarm-detector $(BUILD)/test-spoken-time $(BUILD)/test-timezone \
 		$(BUILD)/test-voice-stream \
 		$(BUILD)/test-sttd $(BUILD)/test-llm-provider \
@@ -1729,7 +1811,7 @@ clean:
 		$(BUILD)/sttd.arm.o $(BUILD)/stt_engine_sherpa.arm.o \
 		$(BUILD)/test-wake-engine-arm32 $(BUILD)/wake-adapter-client-arm32 \
 		$(BUILD)/stt-stream-file-client-arm32 \
-		$(BUILD)/*.wake.arm.o $(BUILD)/wake_engine_onnx.arm.o \
+		$(BUILD)/*.wake.arm.o $(WAKE_ENGINE_ARM_OBJECTS) \
 		$(BUILD)/test_wake_engine.arm.o
 
 # Runs the real HTTP request processor with isolated mock device operations.

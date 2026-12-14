@@ -97,8 +97,24 @@ build, but are not vendored as source in this repository's current `main` tree:
 - **SpeexDSP** — optional host/runtime dependency for AEC and resampling. Use
   the license and notices supplied by the installed or packaged SpeexDSP copy.
 - **sherpa-onnx and ONNX Runtime** — optional ARM32 inference build inputs for
-  the real STT/TTS/wake-word targets. Their source, binary, model, and license
-  obligations belong to the corresponding build/image release boundary.
+  the real STT/TTS targets, and the reference wake engine used by the host
+  voice-e2e harness. Their source, binary, model, and license obligations
+  belong to the corresponding build/image release boundary.
+- **ExecuTorch, XNNPACK, pthreadpool, cpuinfo and FlatCC** — ARM32 build inputs
+  for the device wake-word daemon (`libreecho-waked`), which links them
+  statically together with the openWakeWord feature programs. Their source,
+  binary, model, and license obligations belong to the corresponding
+  build/image release boundary.
+- **TensorFlow Lite Micro and microfrontend** — statically linked into the
+  dual wake-word daemon alongside (not instead of) ExecuTorch. Platform supplies
+  the pinned TFLM source, generated operator resolver, microfrontend/KissFFT
+  dependencies and their Apache-2.0/BSD notices; none is vendored here. The
+  `microWakeWord` model manifests and weights come from
+  [esphome/micro-wake-word-models](https://github.com/esphome/micro-wake-word-models).
+  Their exact model licenses and provenance must accompany the feature payload;
+  LibreEcho's MIT license does not cover these weights. Runtime selection keeps
+  only one inference backend active; shipping both does not waive either
+  backend's distribution obligations.
 - **Wyoming services/protocol** — an external integration used by custom and
   Home Assistant speech modes. See the links in
   [`docs/HOME_ASSISTANT_VOICE.md`](docs/HOME_ASSISTANT_VOICE.md).
