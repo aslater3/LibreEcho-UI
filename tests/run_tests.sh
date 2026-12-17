@@ -163,6 +163,7 @@ make build/test-sound-store build/test-event-sound
 ./build/test-audiod-review
 make build/test-audiod-lidar
 ./build/test-audiod-lidar
+python3 tests/run_radar_audio_qualification.py
 ./build/test-led-night-review
 ./build/test-button-settings
 ./build/test-alarm-time-consistency
