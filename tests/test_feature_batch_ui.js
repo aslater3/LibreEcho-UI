@@ -131,6 +131,7 @@ const navItems = vm.runInThisContext('navItems');
 const networkPage = vm.runInThisContext('networkPage');
 const devicePage = vm.runInThisContext('devicePage');
 const newsHtml = vm.runInThisContext('newsHtml');
+const newsSettingsPanel = vm.runInThisContext('newsSettingsPanel');
 const systemPage = vm.runInThisContext('systemPage');
 const bindVoiceHistory = vm.runInThisContext('bindVoiceHistory');
 const voiceHistoryLoad = vm.runInThisContext('voiceHistoryLoad');
@@ -511,8 +512,9 @@ async function caseDeviceRoom() {
    only links to the project's own HTTPS sites. */
 async function caseNewsCard() {
     let html = newsHtml({ enabled: false, state: 'disabled', items: [] });
-    has(html, 'id="news-on"', 'news off offers Turn on');
-    has(html, 'nothing about this device is sent', 'news off explains what is fetched');
+    checkEqual(html, '', 'news off shows no panel on the Overview');
+    has(newsSettingsPanel({ enabled: false, state: 'disabled' }), 'nothing about this device is sent', 'the System switch explains what is fetched');
+    has(newsSettingsPanel({ enabled: true, state: 'fresh' }), 'id="news-enabled" type="checkbox" checked', 'the System switch shows news on');
     const items = [
         { id: 'a', type: 'release', date: '2026-10-16', title: '0.14 <img src=x>', summary: 'S', url: 'https://github.com/aslater3/LibreEcho/releases' },
         { id: 'b', type: 'security', date: '2026-10-15', title: 'Bad link', summary: '', url: 'https://evil.example/x' },

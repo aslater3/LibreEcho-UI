@@ -1052,6 +1052,25 @@ static void read_hardware_identity(char *model, size_t model_size,
     }
 }
 
+/* The first device-tree compatible entry names the board: "amzn,lidar-pvt"
+   on an Echo Plus 2nd gen. Keep the codename after the vendor prefix and drop
+   the build-stage suffix (-pvt, -evt, -dvt) so the web UI can pick its picture. */
+static void read_product(char *product, size_t product_size)
+{
+    char buffer[256], *name, *dash;
+
+    product[0] = '\0';
+    if (read_dt_string("compatible", buffer, sizeof(buffer)) <= 0)
+        return;
+    name = strchr(buffer, ',');
+    name = name ? name + 1 : buffer;
+    dash = strrchr(name, '-');
+    if (dash && (!strcmp(dash, "-pvt") || !strcmp(dash, "-evt") ||
+                 !strcmp(dash, "-dvt")))
+        *dash = '\0';
+    snprintf(product, product_size, "%s", name);
+}
+
 static int device(struct le_backend *b, struct le_device_info *o)
 {
     struct utsname u;
@@ -1063,6 +1082,7 @@ static int device(struct le_backend *b, struct le_device_info *o)
     read_hardware_identity(o->model, sizeof(o->model),
                            o->hardware_revision,
                            sizeof(o->hardware_revision));
+    read_product(o->product, sizeof(o->product));
     if (read_device_serial(o->serial, sizeof(o->serial)) != 0 &&
         read_redacted_boot_id(o->serial, sizeof(o->serial)) != 0)
         strcpy(o->serial, "unavailable");

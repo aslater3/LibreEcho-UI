@@ -2513,7 +2513,9 @@ can apply it before sign-in. They are cosmetic and carry nothing sensitive.
 Read or set the appearance (#188): `{"ui_theme":"classic"|"setup","color_mode":"dark"|"light"|""}`.
 `color_mode` is `""` until the owner picks one; a PUT with `"color_mode":""`
 clears the device choice again, so a client can save back the body GET returned.
-A PUT may send either field or both; any other member, a duplicate, an unknown
+`hide_github` (boolean, default `false`) hides the sidebar "View on GitHub"
+link in every browser; GET and `/api/v1/config` report it. A PUT may send any of
+the three fields; any other member, a duplicate, an unknown
 value or an empty object is `400`, and nothing is changed. The values are saved
 in `web-config.json` and carried by configuration export/import. `setup` applies
 the setup wizard's palette to the control centre in dark mode; light mode keeps
