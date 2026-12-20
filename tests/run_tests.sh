@@ -288,6 +288,7 @@ sh tests/test_pr95_followups_contract.sh
 sh tests/test_setup_connectivity_contract.sh
 sh tests/test_voice_pipeline_restart_contract.sh
 sh tests/test_service_env_isolation_contract.sh
+sh tests/test_tts_threads.sh
 make build/test-service-cancel-linux
 ./build/test-service-cancel-linux
 make build/test-service-env-isolation
@@ -417,10 +418,18 @@ make build/test-voice-pipeline build/test-voice-whisper
 make build/test-voice-listening-feedback
 ./build/test-voice-stream
 ./build/test-sttd
+if [ -n "${SHERPA_HOST_PREFIX:-}" ]; then
+    python3 tests/test_zipformer_start.py
+fi
 ./build/test-llm-provider
 ./build/test-llm-http
 ./build/test-llm-store
 ./build/test-agentd
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections -Isrc -Isrc/adapter \
+    tests/test_agent_tts_budget.c src/adapter/voice_history.c src/json.c \
+    src/log.c -Wl,--gc-sections -pthread -o build/test-agent-tts-budget
+./build/test-agent-tts-budget
 # The voice-history clear/generation race: a clear during in-flight
 # recognition must not let the cleared transcript or failure reappear.
 make build/test-agentd-voice-history-race
@@ -437,6 +446,7 @@ make build/test-stop-intent
 python3 tests/test_stop_intent_integration.py
 ./build/test-voice-whisper
 ./build/test-voice-pipeline
+python3 tests/test_voice_handoff.py
 # Stop without the wake word (#405): the wake-free stop window in the pipeline,
 # then the real agent acting on it (timer, reply, chatter, remote STT guard).
 make build/test-voice-pipeline-stop-window build/mock-llm-curl
@@ -464,6 +474,11 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -o build/test-ttsd
 ./build/test-ttsd
+python3 tests/test_tts_continuity.py
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_tts_local_buffer.c src/log.c \
+    -pthread -lm -o build/test-tts-local-buffer
+./build/test-tts-local-buffer
 sh tests/test_timed.sh
 # GPT-Live: preroll ring indexing, the session state machine driven by the mock
 # transport, the delegation allow-list, and the whole daemon end-to-end against
