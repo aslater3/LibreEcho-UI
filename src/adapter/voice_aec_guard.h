@@ -27,6 +27,8 @@ struct le_voice_aec_guard {
     unsigned int suppressed_logs;
     uint64_t last_log_ns;
     uint64_t last_status_ns;
+    uint64_t capture_ns, min_slack_ns, max_backlog_ns;
+    unsigned int slack_frames, capture_reanchors;
 };
 
 void le_voice_aec_guard_init(struct le_voice_aec_guard *guard,
@@ -38,6 +40,14 @@ int le_voice_aec_guard_update(struct le_voice_aec_guard *guard,
                               struct le_voice_reference *reference,
                               int reference_active,
                               uint64_t now_ns);
+/* Called for every complete 10 ms block, including dry frames. queued is
+ * the number of complete mono samples after it at the read boundary.
+ * Returns whether this block should go through the canceller. */
+int le_voice_aec_guard_capture(struct le_voice_aec_guard *guard,
+                               struct le_voice_aec *aec,
+                               struct le_voice_reference *reference,
+                               uint64_t received_ns, size_t queued,
+                               uint64_t timeout_ns);
 /* Rewrites the status file when due (or when force is set). */
 void le_voice_aec_guard_status(struct le_voice_aec_guard *guard,
                                const struct le_voice_reference *reference,

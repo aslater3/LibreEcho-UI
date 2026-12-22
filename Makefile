@@ -1154,6 +1154,30 @@ $(BUILD)/test-avrcp-wire-format: tests/test_avrcp_wire_format.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc $^ -lm -o $@
 
+# Silent synthetic microphone checks. No ALSA, production sockets or models.
+FRONT_END_C = src/adapter/voice_reference.c src/adapter/voice_aec_guard.c \
+		src/adapter/voice_aec.c src/adapter/voice_dsp.c
+FRONT_END_H = $(FRONT_END_C:.c=.h) src/adapter/voice_reference_policy.h \
+		src/adapter/mic_beamformer.h src/adapter/mic_beam_group.h \
+		src/adapter/voice_ns.h src/adapter/mic_array_geometry.h
+$(BUILD)/test-reference-edge: tests/test_voice_reference_edge.c $(FRONT_END_C)
+$(BUILD)/test-beam-group: tests/test_mic_beam_group.c src/adapter/mic_beamformer.c
+$(BUILD)/mic-eval: tests/mic_eval_harness.c $(FRONT_END_C) \
+		src/adapter/mic_beamformer.c src/adapter/voice_ns.c
+$(BUILD)/test-reference-edge $(BUILD)/test-beam-group $(BUILD)/mic-eval: $(FRONT_END_H)
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
+		-Wpedantic -Werror -Isrc -Isrc/adapter -I$(SPEEX_PREFIX)/include \
+		$(filter %.c,$^) $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+
+.PHONY: test-voice-front-end
+test-voice-front-end: $(BUILD)/test-reference-edge $(BUILD)/test-beam-group $(BUILD)/mic-eval
+	@set -eu; umask 077; tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/le-fe.XXXXXX"); \
+		trap 'rm -rf "$$tmp"' EXIT; export TMPDIR="$$tmp"; \
+		$(BUILD)/test-reference-edge; $(BUILD)/test-beam-group; \
+		$(BUILD)/mic-eval --mode synthetic --report-csv "$$tmp/results.csv"; \
+		test "$$(wc -l < "$$tmp/results.csv")" -eq 73
+
 $(BUILD)/test-voice-reference: tests/test_voice_reference.c src/adapter/voice_reference.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -I$(SPEEX_PREFIX)/include \
@@ -1418,6 +1442,8 @@ $(BUILD)/voice_aec_guard.wake.arm.o: src/adapter/voice_aec_guard.h \
 $(BUILD)/clap_detector.wake.arm.o: src/adapter/clap_detector.h
 $(BUILD)/smoke_alarm_detector.wake.arm.o: src/adapter/smoke_alarm_detector.h
 $(BUILD)/voice_reference.wake.arm.o: src/adapter/voice_reference.h
+$(BUILD)/voice_reference.wake.arm.o $(BUILD)/voice_aec_guard.wake.arm.o \
+		$(BUILD)/waked.wake.arm.o: src/adapter/voice_reference_policy.h
 $(BUILD)/voice_dsp.wake.arm.o: src/adapter/voice_dsp.h
 $(BUILD)/wake_worker.wake.arm.o: src/adapter/wake_worker.h \
 	src/adapter/wake_engine.h

@@ -417,6 +417,13 @@ make build/test-voice-ns build/test-voice-pipeline-noise
 ./build/test-voice-pipeline-noise
 ./build/test-voice-reference
 ./build/test-voice-aec-guard
+make test-voice-front-end
+python3 tests/test_voice_front_end_profile.py
+if [ -n "${LE_TEST_D0_MODEL_DIR:-}" ]; then
+    : "${SHERPA_HOST_PREFIX:?set SHERPA_HOST_PREFIX for the D0 model test}"
+    timeout 120 python3 tests/test_stt_digital_start.py
+fi
+LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP=1 ./build/test-voice-pipeline-noise
 ./build/test-spoken-time
 ./build/test-timezone
 make build/test-voice-stream build/test-sttd build/test-llm-provider \

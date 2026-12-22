@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "voice_reference_policy.h"
+
 #define LE_VOICE_REFERENCE_MAGIC 0x5241454cU
 #define LE_VOICE_REFERENCE_VERSION 1U
 #define LE_VOICE_REFERENCE_INPUT_RATE 48000U
@@ -40,6 +42,7 @@ struct le_voice_reference {
     unsigned int underflows;
     unsigned int overruns;
     int have_sequence;
+    struct le_voice_reference_edge_state edge;
 };
 
 int le_voice_reference_open(struct le_voice_reference *reference,
@@ -49,11 +52,38 @@ int le_voice_reference_drain(struct le_voice_reference *reference);
 void le_voice_reference_read(struct le_voice_reference *reference,
                              int16_t *output,
                              size_t samples);
+/* One capture block, after guard_update. The raw FIFO reader above is
+ * deliberately untimed and must not be mixed with this reader. */
+void le_voice_reference_read_frame(struct le_voice_reference *reference,
+                                   int16_t *output, size_t samples);
 int le_voice_reference_active(const struct le_voice_reference *reference,
                               uint64_t now_ns,
                               uint64_t timeout_ns);
 /* Drops buffered samples and resampler history (not the counters). */
 void le_voice_reference_clear(struct le_voice_reference *reference);
 void le_voice_reference_close(struct le_voice_reference *reference);
+
+/*
+ * Opt-in experimental fresh-edge preservation policy (disabled by default).
+ * When enabled, valid fresh samples arriving ahead of an inactive->active
+ * rising edge are preserved while stale samples, inactive packets and
+ * late/reordered packets are rejected without suppressing underflow counters.
+ */
+void le_voice_reference_set_preserve_fresh_edge(
+    struct le_voice_reference *reference,
+    int enabled,
+    uint64_t freshness_timeout_ns);
+int le_voice_reference_preserve_fresh_edge_enabled(
+    const struct le_voice_reference *reference);
+size_t le_voice_reference_prune_stale(struct le_voice_reference *reference,
+                                      uint64_t now_ns,
+                                      uint64_t timeout_ns);
+void le_voice_reference_note_inactive(struct le_voice_reference *reference,
+                                      int expired);
+void le_voice_reference_note_frame_time(struct le_voice_reference *reference,
+                                        uint64_t now_ns);
+void le_voice_reference_get_diagnostics(
+    const struct le_voice_reference *reference,
+    struct le_voice_reference_diag *out);
 
 #endif
