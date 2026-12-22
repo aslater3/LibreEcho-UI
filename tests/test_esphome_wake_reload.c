@@ -376,6 +376,7 @@ static void capture_continues(struct le_wake_worker *worker, struct waked_ipc *i
             command(ipc, worker, "set_word", "{\"word\":\"Alexa\"}", 1,
                     "capture reload failed");
         require(process_frame(&aec, &guard, &reference, &vad, worker, ipc, microphone,
+                              monotonic_nanoseconds(), 0, /* no queued samples */
                               preroll, &position, -1, 0, &metrics) == 0,
                 "capture processing stopped across reload");
         require(le_voice_stream_read_frame(pair[0], &frame) == 1,

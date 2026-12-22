@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "mic_array_geometry.h"
+#include "mic_beam_group.h"
 
 #define BEAM_PI 3.14159265358979323846
 /* Speech band used to score beams: bins 5..64 are 312 Hz to 4 kHz. */
@@ -294,6 +295,15 @@ int le_beamformer_init(struct le_beamformer *bf,
     return design(bf);
 }
 
+void le_beamformer_set_experimental_group_select(
+    struct le_beamformer *bf, int enabled)
+{
+    if (!bf)
+        return;
+    bf->experimental_group_select = enabled ? 1 : 0;
+    bf->hold_frames = 0;
+}
+
 static void process_hop(struct le_beamformer *bf)
 {
     static float xr[LE_VOICE_LOGICAL_CHANNELS][LE_BEAM_BINS];
@@ -344,6 +354,59 @@ static void process_hop(struct le_beamformer *bf)
     if (bf->locked >= 0) {
         bf->selected = (unsigned int)bf->locked;
         bf->candidate_frames = 0;
+        bf->hold_frames = 0;
+    } else if (bf->experimental_group_select && bf->beam_count >= 3U) {
+        float group_score[LE_BEAM_MAX_BEAMS];
+        unsigned int best_group = 0;
+
+        for (b = 0; b < bf->beam_count; ++b) {
+            unsigned int prev_b = (b + bf->beam_count - 1U) % bf->beam_count;
+            unsigned int next_b = (b + 1U) % bf->beam_count;
+
+            group_score[b] = LE_BEAM_GROUP_NEIGHBOUR_WEIGHT * bf->score[prev_b] +
+                             LE_BEAM_GROUP_CENTRE_WEIGHT * bf->score[b] +
+                             LE_BEAM_GROUP_NEIGHBOUR_WEIGHT * bf->score[next_b];
+            if (group_score[b] > group_score[best_group])
+                best_group = b;
+        }
+        if (bf->hold_frames > 0U) {
+            --bf->hold_frames;
+            bf->candidate_frames = 0;
+        } else if (best_group != bf->selected &&
+                   group_score[best_group] > BEAM_ACTIVE_SCORE &&
+                   group_score[best_group] >
+                       group_score[bf->selected] * BEAM_SWITCH_RATIO) {
+            unsigned int diff =
+                (best_group + bf->beam_count - bf->candidate) % bf->beam_count;
+            int near_candidate = bf->candidate_frames > 0U &&
+                (diff == 0U || diff == 1U || diff == bf->beam_count - 1U);
+
+            if (near_candidate) {
+                bf->candidate = best_group;
+                if (++bf->candidate_frames >= BEAM_SWITCH_HOPS) {
+                    unsigned int prev_b =
+                        (best_group + bf->beam_count - 1U) % bf->beam_count;
+                    unsigned int next_b = (best_group + 1U) % bf->beam_count;
+                    unsigned int target = best_group;
+
+                    if (bf->score[prev_b] > bf->score[target])
+                        target = prev_b;
+                    if (bf->score[next_b] > bf->score[target])
+                        target = next_b;
+                    if (target != bf->selected) {
+                        bf->selected = target;
+                        ++bf->switches;
+                        bf->hold_frames = LE_BEAM_GROUP_HOLD_HOPS;
+                    }
+                    bf->candidate_frames = 0;
+                }
+            } else {
+                bf->candidate = best_group;
+                bf->candidate_frames = 1;
+            }
+        } else {
+            bf->candidate_frames = 0;
+        }
     } else if (best != bf->selected && bf->score[best] > BEAM_ACTIVE_SCORE &&
         bf->score[best] > bf->score[bf->selected] * BEAM_SWITCH_RATIO) {
         if (best == bf->candidate) {

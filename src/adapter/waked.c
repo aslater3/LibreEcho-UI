@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -817,6 +818,7 @@ static int process_frame(struct le_voice_aec *aec,
                          struct le_wake_worker *wake_worker,
                          struct waked_ipc *ipc,
                          const int16_t *microphone,
+                         uint64_t received_ns, size_t queued_samples,
                          int16_t *preroll,
                          size_t *preroll_position,
                          int dump_fd,
@@ -827,18 +829,18 @@ static int process_frame(struct le_voice_aec *aec,
     int16_t clean[LE_VOICE_AEC_FRAME_SAMPLES];
     struct le_voice_vad_result vad_result;
     float vad_score;
-    uint64_t now_ns = monotonic_nanoseconds();
-    int playback_active = le_voice_reference_active(
-        reference, now_ns, REFERENCE_TIMEOUT_NS);
+    int playback_active = le_voice_aec_guard_capture(
+        guard, aec, reference, received_ns, queued_samples, REFERENCE_TIMEOUT_NS);
     size_t dump_count = LE_VOICE_AEC_FRAME_SAMPLES;
 
     metrics->playback_active = playback_active;
-    (void)le_voice_aec_guard_update(guard, aec, reference,
-                                    playback_active, now_ns);
     if (playback_active) {
-        le_voice_reference_read(reference, far_end,
-                                LE_VOICE_AEC_FRAME_SAMPLES);
+        unsigned int before = reference->underflows;
+        le_voice_reference_read_frame(reference, far_end,
+                                      LE_VOICE_AEC_FRAME_SAMPLES);
         le_voice_aec_process(aec, microphone, far_end, clean);
+        le_voice_aec_postfilter(aec, microphone, far_end, clean,
+                                before == reference->underflows);
         ++metrics->aec_frames;
     } else {
         memset(far_end, 0, sizeof(far_end));
@@ -861,7 +863,7 @@ static int process_frame(struct le_voice_aec *aec,
     ++metrics->processed_frames;
     ipc->samples_written =
         metrics->processed_frames * LE_VOICE_AEC_FRAME_SAMPLES;
-    metrics->last_capture_ns = now_ns;
+    metrics->last_capture_ns = received_ns;
     publish_audio_frame(
         ipc,
         (metrics->processed_frames - 1U) *
@@ -995,10 +997,25 @@ static int run_waked(const struct waked_config *config)
         perror("waked: reference socket");
         goto out;
     }
+    {
+        const char *ref_edge = getenv("LE_WAKED_EXPERIMENTAL_REF_EDGE");
+
+        if (ref_edge && strcmp(ref_edge, "1") == 0) {
+            le_voice_reference_set_preserve_fresh_edge(
+                &reference, 1, REFERENCE_TIMEOUT_NS);
+            fprintf(stderr,
+                    "waked: experimental fresh-edge reference preservation enabled\n");
+        }
+    }
     if (le_voice_aec_init(&aec, LE_VOICE_AEC_FRAME_SAMPLES,
                           LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES) < 0) {
         fprintf(stderr, "waked: unable to initialize AEC\n");
         goto out;
+    }
+    {
+        const char *residual = getenv("LE_WAKED_EXPERIMENTAL_RESIDUAL");
+        aec.residual_enabled = le_voice_reference_preserve_fresh_edge_enabled(
+            &reference) && residual && strcmp(residual, "1") == 0;
     }
     le_voice_vad_init(&vad);
     if (le_voice_vad_set_floor_rms(
@@ -1118,6 +1135,8 @@ static int run_waked(const struct waked_config *config)
         if (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL))
             break;
         if (descriptors[0].revents & POLLIN) {
+            uint64_t received_ns;
+            int queued_bytes = 0;
             ssize_t count = read(
                 microphone_fd, microphone_bytes + microphone_used,
                 sizeof(microphone_bytes) - microphone_used);
@@ -1127,6 +1146,14 @@ static int run_waked(const struct waked_config *config)
             if (count <= 0)
                 break;
             microphone_used += (size_t)count;
+#ifdef FIONREAD
+            /* A single read holds at most eight blocks. Include any tail
+             * already in the stream socket, not the bytes just consumed. */
+            if (reference.edge.preserve_fresh_edge &&
+                (ioctl(microphone_fd, FIONREAD, &queued_bytes) < 0 || queued_bytes < 0))
+                queued_bytes = 0;
+#endif
+            received_ns = reference.edge.preserve_fresh_edge ? monotonic_nanoseconds() : 0;
             while (microphone_used >=
                    LE_VOICE_AEC_FRAME_SAMPLES * sizeof(int16_t)) {
                 int16_t microphone[LE_VOICE_AEC_FRAME_SAMPLES];
@@ -1141,6 +1168,8 @@ static int run_waked(const struct waked_config *config)
                 microphone_used -= frame_bytes;
                 frame_result = process_frame(
                     &aec, &aec_guard, &reference, &vad, &wake_worker, &ipc, microphone,
+                    reference.edge.preserve_fresh_edge ? received_ns : monotonic_nanoseconds(),
+                    (microphone_used + (size_t)queued_bytes) / sizeof(int16_t),
                     preroll, &preroll_position, dump_fd, dump_limit,
                     &metrics);
                 if (frame_result < 0)

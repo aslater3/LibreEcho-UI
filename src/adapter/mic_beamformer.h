@@ -56,11 +56,20 @@ struct le_beamformer {
     unsigned long switches;
     int locked;              /* -1 = automatic selection, else beam index */
     int primed;
+    int experimental_group_select;
+    unsigned int hold_frames;
 };
 
 /* Returns 0, or -1 when mic_mask or beam_count is unusable. */
 int le_beamformer_init(struct le_beamformer *beamformer,
                        unsigned int mic_mask, unsigned int beam_count);
+
+/*
+ * Opt-in experimental overlapping three-beam group selector with 12-hop hold
+ * (disabled by default; separate from AEC reference handling).
+ */
+void le_beamformer_set_experimental_group_select(
+    struct le_beamformer *beamformer, int enabled);
 
 /* One calibrated logical frame in, one beamformed sample out. */
 int16_t le_beamformer_sample(struct le_beamformer *beamformer,
