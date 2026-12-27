@@ -1009,7 +1009,9 @@ $(BUILD)/tts_engine_sherpa.arm.o: $(TTSD_SHERPA_CXX_SOURCES)
 $(BUILD)/stt_engine_sherpa.arm.o: $(STTD_SHERPA_CXX_SOURCES)
 	$(CROSS_COMPILE)g++ $(SHERPA_CXXFLAGS) -c $< -o $@
 
-$(BUILD)/ttsd.arm.o: src/adapter/ttsd.c
+$(BUILD)/adapter/agentd.o $(BUILD)/adapter/ttsd.o $(BUILD)/test-agentd-clock: src/adapter/tts_boundaries.h
+
+$(BUILD)/ttsd.arm.o: src/adapter/ttsd.c src/adapter/tts_boundaries.h src/adapter/tts_level.h
 	$(CROSS_COMPILE)$(CC) -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-D_POSIX_C_SOURCE=200809L -DLE_TTSD_ENGINE_SHERPA -std=c99 -O2 -Isrc -Isrc/adapter -c $< -o $@
 
@@ -1189,6 +1191,9 @@ $(BUILD)/test-voice-aec-guard: tests/test_voice_aec_guard.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -Isrc/adapter -I$(SPEEX_PREFIX)/include \
 		$^ $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+
+$(BUILD)/test-agentd-clock: tests/test_agentd_clock.c src/adapter/agentd.c src/adapter/spoken_time.h $(filter-out $(BUILD)/adapter/agentd.o,$(AGENTD_OBJECTS))
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc tests/test_agentd_clock.c $(filter-out $(BUILD)/adapter/agentd.o,$(AGENTD_OBJECTS)) $(LDFLAGS) -lpthread -lm -o $@
 
 $(BUILD)/test-spoken-time: tests/test_spoken_time.c src/adapter/spoken_time.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \

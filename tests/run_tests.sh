@@ -424,6 +424,8 @@ if [ -n "${LE_TEST_D0_MODEL_DIR:-}" ]; then
     timeout 120 python3 tests/test_stt_digital_start.py
 fi
 LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP=1 ./build/test-voice-pipeline-noise
+make build/test-agentd-clock
+./build/test-agentd-clock
 ./build/test-spoken-time
 ./build/test-timezone
 make build/test-voice-stream build/test-sttd build/test-llm-provider \
@@ -487,6 +489,8 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -o build/test-ttsd
 ./build/test-ttsd
 python3 tests/test_tts_continuity.py
+sh tests/test_tts_lookahead.sh
+sh tests/test_tts_natural.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_tts_local_buffer.c src/log.c \
     -pthread -lm -o build/test-tts-local-buffer

@@ -13,11 +13,13 @@
 #include "timer_schedule.h"
 #include "stop_intent.h"
 #include "voice_reply.h"
+#include "tts_boundaries.h"
 #include "../config_store.h"
 #include "../json.h"
 #include "../log.h"
 #include "../timezone.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -25,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <semaphore.h>
@@ -506,7 +509,8 @@ static int play_sentence_internal(void *context, const char *text, int queued)
         "{\"text\":\"%s\",\"request_id\":\"%s\"}",
         escaped, request_id);
     if (length <= 0 || length >= (int)sizeof(args) ||
-        adapter_call(state->audio_socket, 1000, "speak", args,
+        adapter_call(queued == 2 ? state->tts_socket : state->audio_socket,
+                     1000, queued == 2 ? "enqueue_speech" : "speak", args,
                      response, sizeof(response)) != LE_ADAPTER_OK) {
         note_tts_failure(state);
         return -1;
@@ -518,26 +522,35 @@ static int play_sentence_internal(void *context, const char *text, int queued)
     pthread_mutex_unlock(&state->metrics_mutex);
 
     /*
-     * ttsd acknowledges before synthesis. It is intentionally single-flight,
-     * so wait until its status endpoint becomes responsive and idle before
-     * dequeuing another sentence. During in-process synthesis the status call
-     * times out; this keeps the provider stream unblocked in its own thread.
+     * ttsd acknowledges before synthesis. Legacy peers are single-flight;
+     * wait for idle before dequeuing another sentence. A lookahead-capable
+     * peer instead advertises bounded next-request capacity below. Both paths
+     * keep the provider stream unblocked in its own thread.
      */
     /* Cancellation can race the initial speak request. Check again after
        acknowledgement, so a late speak cannot restart a cancelled turn. */
     if (queued && le_voice_playback_cancelled(&state->playback))
         return adapter_call(state->audio_socket, 1000, "stop_speech", NULL,
                             response, sizeof(response));
+    if (queued == 2)
+        return 0; /* Bounded lookahead accepted; outer callback waits for drain. */
     if (access(state->tts_socket, F_OK) != 0)
         return 0;
-    /* Forked local synthesis reports speaking during preparation too.
-     * Allow 60 s preparation plus 120 s retained PCM. Keep the original
-     * poll count for other engines; bound slow polls by elapsed time. */
+    /* Local preparation + playback gets 180 s per completed accepted item.
+     * Remote/legacy peers retain finite 30 s/180 s elapsed budgets. Prefetch
+     * is capped at nine accepted requests, with a matching absolute ceiling. */
     uint64_t wait_start = monotonic_milliseconds();
+    uint64_t last_progress = wait_start;
+    int64_t completed_requests = 0;
+    unsigned int accepted_items = 1;
+    int lookahead_peer = 0;
     int local_speech = 0;
-    for (attempt = 0; running && attempt < 3600 &&
-         (attempt < 600 || local_speech) &&
-         monotonic_milliseconds() - wait_start < 180000U; ++attempt) {
+    int peer_known = 0;
+    for (attempt = 0; running &&
+         monotonic_milliseconds() - wait_start <
+             180000ULL * accepted_items &&
+         monotonic_milliseconds() - last_progress <
+             (!peer_known || local_speech ? 180000U : 30000U); ++attempt) {
         if (queued && le_voice_playback_cancelled(&state->playback))
             return adapter_call(state->audio_socket, 1000, "stop_speech", NULL,
                                 response, sizeof(response));
@@ -589,14 +602,67 @@ static int play_sentence_internal(void *context, const char *text, int queued)
                          response, sizeof(response)) == LE_ADAPTER_OK &&
             json_get_bool(response, "speaking", &speaking) == 1) {
             char engine[32];
+            int accepts_next = 0, failed = 0;
+            if (json_get_bool(response, "failed", &failed) == 1 && failed) {
+                goto failed_speech;
+            }
+            (void)json_get_bool(response, "lookahead", &lookahead_peer);
+            if (lookahead_peer) {
+                long long completed;
+                /* Renew only for a completed accepted request. Responsive
+                 * status and enqueue acknowledgments are not progress. */
+                if (json_get_int64_top_level(response, "completed_requests", &completed) == 1 &&
+                    completed > completed_requests && completed <= accepted_items) {
+                    completed_requests = completed;
+                    last_progress = monotonic_milliseconds();
+                }
+            }
+            if (queued && lookahead_peer && json_get_bool(response, "accepts_next", &accepts_next) == 1 &&
+                accepts_next && accepted_items < LE_VOICE_PLAYBACK_QUEUE + 1U) {
+                char next[LE_VOICE_REPLY_SEGMENT_MAX];
+                int have_next = 0;
+                /* This callback owns the playback worker until all accepted
+                 * items drain. Consume only one next text per capacity ack;
+                 * provider streaming remains independent and bounded. */
+                pthread_mutex_lock(&state->playback.mutex);
+                if (!state->playback.cancelled && state->playback.count) {
+                    memcpy(next, state->playback.items[state->playback.read_index],
+                           sizeof(next));
+                    state->playback.read_index =
+                        (state->playback.read_index + 1) % LE_VOICE_PLAYBACK_QUEUE;
+                    --state->playback.count;
+                    have_next = 1;
+                }
+                pthread_mutex_unlock(&state->playback.mutex);
+                if (have_next) {
+                    if (play_sentence_internal(state, next, 2) != 0)
+                        goto failed_speech;
+                    ++accepted_items;
+                    speaking = 1;
+                }
+            }
             if (!speaking)
                 return 0;
-            local_speech = json_get_string(response, "engine", engine,
+            local_speech = lookahead_peer || (json_get_string(response, "engine", engine,
                                            sizeof(engine)) == 1 &&
-                           !strcmp(engine, "sherpa-onnx");
+                           !strcmp(engine, "sherpa-onnx"));
+            peer_known = 1;
         }
         nanosleep(&delay, NULL);
     }
+failed_speech:
+    /* Fence queued text before another worker callback can restart speech. */
+    if (queued) {
+        pthread_mutex_lock(&state->playback.mutex);
+        state->playback.cancelled = 1;
+        state->playback.count = 0;
+        state->playback.read_index = state->playback.write_index;
+        pthread_mutex_unlock(&state->playback.mutex);
+    }
+    (void)adapter_call(state->tts_socket, 1000, "stop_speech", NULL,
+                       response, sizeof(response));
+    (void)adapter_call(state->audio_socket, 1000, "stop_speech", NULL,
+                       response, sizeof(response));
     note_tts_failure(state);
     return -1;
 }
@@ -1139,6 +1205,8 @@ struct response_stream {
     size_t used;
     size_t tts_used;
     int aggregate_tts;
+    int natural_tts;
+    size_t natural_sent;
     int complete;
 };
 
@@ -1170,6 +1238,86 @@ static int flush_aggregated_tts(struct response_stream *stream)
                                      stream->tts_text);
 }
 
+/* Opt-in for the local Piper deployment. No timers/announcements or legacy
+ * reply splitter changes. Aggregate mode takes precedence. Snapshot per turn,
+ * including the auth retry, rather than consulting the environment per delta. */
+static void init_response_stream(struct response_stream *stream,
+                                 struct agent_state *state)
+{
+    const char *aggregate = getenv("LE_AGENT_TTS_AGGREGATE");
+    const char *natural = getenv("LE_AGENT_TTS_NATURAL");
+    memset(stream, 0, sizeof(*stream));
+    stream->state = state;
+    stream->aggregate_tts = aggregate && !strcmp(aggregate, "1");
+    stream->natural_tts = !stream->aggregate_tts &&
+                          natural && !strcmp(natural, "1");
+    le_voice_reply_init(&stream->reply, enqueue_segment, stream);
+}
+
+
+/* full_text remains the authoritative, bounded transcript. Advance the cursor
+ * only after successful queue admission; failures/cancellation propagate via
+ * the existing queue. Never substitute a size/word-count split for punctuation.
+ * A punctuation-free span exceeding the existing request bound fails explicitly
+ * with the complete transcript still retained, rather than dropping its tail. */
+static int natural_reply_flush(struct response_stream *stream, int finish)
+{
+    size_t i = stream->natural_sent;
+    while (i < stream->used) {
+        const char *text = stream->full_text;
+        unsigned char c = (unsigned char)text[i];
+        size_t end = i + 1;
+        int boundary = c == '\n';
+        if (c == '.' || c == '?' || c == '!') {
+            if (c != '.' || natural_period(text, stream->natural_sent, i)) {
+                while (end < stream->used &&
+                       strchr("?!\"')]}", text[end]))
+                    ++end;
+                /* Need one byte of lookahead, even across provider deltas. */
+                boundary = end < stream->used &&
+                           isspace((unsigned char)text[end]);
+            }
+        } else if ((c == ',' || c == ';' || c == ':') &&
+                   i + 1 - stream->natural_sent >= 32) {
+            boundary = end < stream->used &&
+                       isspace((unsigned char)text[end]) &&
+                       !(i && isdigit((unsigned char)text[i - 1]));
+        }
+        if (!boundary && !(finish && end == stream->used)) {
+            ++i;
+            continue;
+        }
+        if (end - stream->natural_sent >= LE_VOICE_REPLY_SEGMENT_MAX)
+            return -1;
+        {
+            char segment[LE_VOICE_REPLY_SEGMENT_MAX];
+            size_t length = end - stream->natural_sent, j;
+            memcpy(segment, text + stream->natural_sent, length);
+            segment[length] = '\0';
+            for (j = 0; j < length && isspace((unsigned char)segment[j]); ++j)
+                ;
+            if (j == length && (!finish || end < stream->used)) {
+                /* Keep separator whitespace attached to the next text span,
+                 * rather than enqueue an empty utterance or discard bytes. */
+                i = end;
+                continue;
+            }
+            if (j < length && enqueue_segment(stream, segment) != 0)
+                return -1;
+        }
+        stream->natural_sent = end;
+        i = end;
+    }
+    return stream->used - stream->natural_sent >= LE_VOICE_REPLY_SEGMENT_MAX
+        ? -1 : 0;
+}
+
+static int finish_response_reply(struct response_stream *stream)
+{
+    return stream->natural_tts ? natural_reply_flush(stream, 1)
+                               : le_voice_reply_finish(&stream->reply);
+}
+
 static int response_event(void *context, const char *data)
 {
     struct response_stream *stream = context;
@@ -1183,7 +1331,7 @@ static int response_event(void *context, const char *data)
         return -1;
     if (result == LE_LLM_STREAM_COMPLETE) {
         stream->complete = 1;
-        return le_voice_reply_finish(&stream->reply);
+        return finish_response_reply(stream);
     }
     pthread_mutex_lock(&stream->state->metrics_mutex);
     if (!stream->state->first_text_ms)
@@ -1196,7 +1344,8 @@ static int response_event(void *context, const char *data)
     memcpy(stream->full_text + stream->used,
            delta, strlen(delta) + 1);
     stream->used += strlen(delta);
-    return le_voice_reply_feed(&stream->reply, delta);
+    return stream->natural_tts ? natural_reply_flush(stream, 0)
+                               : le_voice_reply_feed(&stream->reply, delta);
 }
 
 /* --------------------------- Timer requests ----------------------------- */
@@ -1466,11 +1615,7 @@ static int generate_response(struct agent_state *state,
         snprintf(error, error_size, "%s", state->auth_error);
         return -1;
     }
-    memset(&stream, 0, sizeof(stream));
-    stream.state = state;
-    stream.aggregate_tts = getenv("LE_AGENT_TTS_AGGREGATE") &&
-                           !strcmp(getenv("LE_AGENT_TTS_AGGREGATE"), "1");
-    le_voice_reply_init(&stream.reply, enqueue_segment, &stream);
+    init_response_stream(&stream, state);
     pthread_mutex_lock(&state->metrics_mutex);
     state->turn_started_ms = latency_start_ms
         ? latency_start_ms : monotonic_milliseconds();
@@ -1496,11 +1641,7 @@ static int generate_response(struct agent_state *state,
             state->provider->response_request(
                 &state->credentials, state->config.model,
                 turn_prompt, transcript, &request) == 0) {
-            memset(&stream, 0, sizeof(stream));
-            stream.state = state;
-            stream.aggregate_tts = getenv("LE_AGENT_TTS_AGGREGATE") &&
-                                   !strcmp(getenv("LE_AGENT_TTS_AGGREGATE"), "1");
-            le_voice_reply_init(&stream.reply, enqueue_segment, &stream);
+            init_response_stream(&stream, state);
             if (le_llm_http_execute(
                     state->curl_path, &request, response_event,
                     &stream, &response) < 0 ||
@@ -1516,7 +1657,7 @@ static int generate_response(struct agent_state *state,
         }
     }
     if (!stream.complete &&
-        le_voice_reply_finish(&stream.reply) < 0) {
+        finish_response_reply(&stream) < 0) {
         snprintf(error, error_size, "%s",
                  "reply playback queue is full");
         return -1;
@@ -1939,6 +2080,31 @@ static int handle_stop_intent(struct agent_state *state, const char *text,
     return 1;
 }
 
+/* Local clock answers share the timer fast path and its playback/history
+ * semantics. Hold the timezone lock through conversion, not just TZ refresh. */
+static int handle_clock_intent(struct agent_state *state, const char *text,
+                               char *spoken, size_t size)
+{
+    enum le_clock_intent intent = le_clock_intent_parse(text);
+    time_t now;
+    struct tm local;
+
+    if (intent == LE_CLOCK_INTENT_NONE)
+        return 0;
+    now = time(NULL);
+    spoken[0] = '\0';
+    pthread_mutex_lock(&agent_timezone_mutex);
+    (void)le_timezone_follow(state->web_config_path);
+    if (now >= LE_TIMER_CLOCK_VALID_EPOCH && localtime_r(&now, &local))
+        le_clock_intent_speech(spoken, size, intent, &local,
+            le_clock_format_twelve_hour(state->config.clock_format));
+    pthread_mutex_unlock(&agent_timezone_mutex);
+    if (!spoken[0])
+        snprintf(spoken, size, "I cannot tell the local time or date until the clock is set.");
+    (void)play_sentence(state, spoken);
+    return 1;
+}
+
 static int command_respond(struct agent_state *state, const char *args,
                            int fd, unsigned long id)
 {
@@ -1954,9 +2120,11 @@ static int command_respond(struct agent_state *state, const char *args,
                         sizeof(transcript)) < 1 ||
         !transcript[0])
         return respond(fd, id, 0, "text is required");
-    /* Timers are answered here rather than by the model, which cannot start
-       one. Anything not a timer request falls straight through. */
-    int timer_result = handle_timer_intent(state, transcript, full_text,
+    /* Native clock and timer intents work before model authentication. */
+    int timer_result = handle_clock_intent(state, transcript, full_text,
+                                           sizeof(full_text));
+    if (!timer_result)
+        timer_result = handle_timer_intent(state, transcript, full_text,
                                            sizeof(full_text));
     if (timer_result < 0)
         return respond(fd, id, 0, full_text);
@@ -2131,7 +2299,9 @@ static void voice_transcript(
      * internet -- can still set, cancel and silence one. Gating them behind
      * the model would make the one thing that works offline stop working.
      */
-    int timer_result = handle_timer_intent(state, text, reply, sizeof(reply));
+    int timer_result = handle_clock_intent(state, text, reply, sizeof(reply));
+    if (!timer_result)
+        timer_result = handle_timer_intent(state, text, reply, sizeof(reply));
     if (timer_result) {
         state->follow_up_armed = 0;
         state->follow_up_depth = 0;

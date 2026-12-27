@@ -28,6 +28,10 @@
 #include "adapter.h"
 #include "log.h"
 #include "tts_engine.h"
+#include "tts_boundaries.h"
+#ifdef LE_TTSD_ENGINE_SHERPA
+#include "tts_level.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -42,6 +46,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -1358,6 +1363,358 @@ static int render_to_file(struct tts_engine *engine, const char *text,
     return 0;
 }
 
+/* In-process lookahead: one model owner, one paced writer, one pending text
+ * and a bounded PCM duration queue. No inference on the socket thread and no fork/model
+ * replica. Cancellation invalidates generations; an uninterruptible native
+ * call may finish, but its result can never reach the bus. */
+static struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t ready;
+    pthread_t producer, writer;
+    struct tts_engine *engine;
+    unsigned long generation, render_generation;
+    int enabled, pending, rendering, playing, failed;
+    int bus_fd;
+    unsigned long completed_requests;
+    char text[LE_TTS_MAX_TEXT], id[LE_TTS_REQUEST_ID_MAX];
+    struct {
+        int16_t *pcm;
+        size_t frames;
+        char id[LE_TTS_REQUEST_ID_MAX];
+        int request_end;
+    } items[8];
+    size_t read_index, write_index, count, queued_frames;
+} lookahead = { .mutex = PTHREAD_MUTEX_INITIALIZER,
+                .ready = PTHREAD_COND_INITIALIZER, .bus_fd = -1 };
+
+static int lookahead_busy_locked(void)
+{
+    return lookahead.pending || lookahead.count || lookahead.playing ||
+        (lookahead.rendering &&
+         lookahead.render_generation == lookahead.generation);
+}
+
+/* Caller holds mutex: close the old writer before admitting replacements. */
+static void lookahead_abort_locked(int failed)
+{
+    ++lookahead.generation;
+    lookahead.pending = 0;
+    while (lookahead.count) {
+        free(lookahead.items[lookahead.read_index].pcm);
+        lookahead.read_index = (lookahead.read_index + 1) % 8;
+        --lookahead.count;
+    }
+    lookahead.write_index = lookahead.read_index;
+    lookahead.queued_frames = 0;
+    lookahead.completed_requests = 0;
+    if (lookahead.bus_fd >= 0) {
+        close(lookahead.bus_fd);
+        lookahead.bus_fd = -1;
+    }
+    /* Writer checks the generation before every nonblocking write. Holding
+     * this mutex across write means no stale write can follow this ack. */
+    lookahead.playing = 0;
+    lookahead.failed = failed;
+    pthread_cond_broadcast(&lookahead.ready);
+}
+
+static void lookahead_cancel(void)
+{
+    pthread_mutex_lock(&lookahead.mutex);
+    lookahead_abort_locked(0);
+    pthread_mutex_unlock(&lookahead.mutex);
+}
+
+static size_t split_lookahead_phrases(const char *text, char **phrases)
+{
+    const char *start = text, *p = text;
+    size_t count = 0;
+    memset(phrases, 0, LE_TTS_STREAM_MAX_PHRASES * sizeof(*phrases));
+    while (*p) {
+        if (count + 1 < LE_TTS_STREAM_MAX_PHRASES &&
+            (*p == '!' || *p == '?' ||
+             (*p == '.' && natural_period(start, 0, (size_t)(p - start)))) &&
+            (p[1] == ' ' || p[1] == '\t' || p[1] == '\n')) {
+            phrases[count] = strndup(start, (size_t)(p + 1 - start));
+            if (!phrases[count++])
+                goto fail;
+            start = p + 1;
+            while (*start == ' ' || *start == '\t' || *start == '\n')
+                ++start;
+            p = start;
+        } else {
+            ++p;
+        }
+    }
+    if (*start) {
+        phrases[count] = strdup(start);
+        if (!phrases[count++])
+            goto fail;
+    }
+    return count;
+fail:
+    free_stream_phrases(phrases, count);
+    return 0;
+}
+
+/* Diagnostic only: 5 ms stereo windows at roughly -50 dBFS RMS.
+ * Do not remove quiet consonants or count generated pauses as starvation. */
+static int quiet_edges(const int16_t *pcm, size_t frames, size_t *front, size_t *back)
+{
+    const size_t window = LE_TTS_BUS_RATE / 200;
+    size_t begin, end = 0;
+    *front = *back = 0;
+    for (begin = 0; begin < frames; begin += window) {
+        size_t stop = frames - begin < window ? frames : begin + window;
+        int64_t energy = 0;
+        size_t sample;
+        for (sample = begin * 2; sample < stop * 2; ++sample)
+            energy += (int64_t)pcm[sample] * pcm[sample];
+        if (energy > (int64_t)(stop - begin) * 2 * 104 * 104) {
+            if (!end)
+                *front = begin;
+            end = stop;
+        }
+    }
+    if (end)
+        *back = frames - end;
+    return end != 0;
+}
+
+static void *lookahead_producer(void *opaque)
+{
+    const char *diagnostic = getenv("LE_TTS_QUIET_STATS");
+    const int stats = diagnostic && !strcmp(diagnostic, "1");
+    (void)opaque;
+    for (;;) {
+        char text[LE_TTS_MAX_TEXT], id[LE_TTS_REQUEST_ID_MAX];
+        char *phrases[LE_TTS_STREAM_MAX_PHRASES];
+        unsigned long generation;
+        size_t count, i;
+        pthread_mutex_lock(&lookahead.mutex);
+        while (!lookahead.pending)
+            pthread_cond_wait(&lookahead.ready, &lookahead.mutex);
+        memcpy(text, lookahead.text, sizeof(text));
+        memcpy(id, lookahead.id, sizeof(id));
+        generation = lookahead.generation;
+        lookahead.render_generation = generation;
+        lookahead.pending = 0;
+        lookahead.rendering = 1;
+        pthread_mutex_unlock(&lookahead.mutex);
+        count = split_lookahead_phrases(text, phrases);
+        for (i = 0; i < count; ++i) {
+            int16_t *pcm = NULL;
+            size_t frames = 0;
+            int rc;
+            double render_ms;
+            struct cpu_boost_state boost;
+            pthread_mutex_lock(&lookahead.mutex);
+            /* Bounded duration lookahead retains slack from tiny phrases.
+             * Reserve before inference: <4 s queued + <=30 s one render,
+             * <=30 s playing, <=30 s native result/resampling in progress.
+             * Eight items independently bounds tiny/zero-duration phrases. */
+            while ((lookahead.count == 8 ||
+                    lookahead.queued_frames >= (size_t)LE_TTS_BUS_RATE * 4) &&
+                   generation == lookahead.generation && !lookahead.failed)
+                pthread_cond_wait(&lookahead.ready, &lookahead.mutex);
+            if (generation != lookahead.generation || lookahead.failed) {
+                pthread_mutex_unlock(&lookahead.mutex);
+                break;
+            }
+            pthread_mutex_unlock(&lookahead.mutex);
+            render_ms = monotonic_milliseconds();
+            cpu_boost_begin(&boost);
+            rc = synthesize_bus_pcm_limited(lookahead.engine, phrases[i],
+                                             &pcm, &frames,
+                                             LE_TTS_LOCAL_MAX_FRAMES / 4);
+            cpu_boost_end(&boost);
+#ifdef LE_TTSD_ENGINE_SHERPA
+            if (!rc && pcm) {
+                const char *level = getenv("LE_TTS_NORMALIZE");
+                if (!level || !strcmp(level, "1")) {
+                    double begin = monotonic_milliseconds();
+                    double gain = tts_level(pcm, frames);
+                    if (stats)
+                        le_log_info("ttsd: level gain_db=%.2f cost_ms=%.2f",
+                                    20*log10(gain), monotonic_milliseconds()-begin);
+                }
+            }
+#endif
+            le_log_info("ttsd: lookahead phrase %zu/%zu render %.1f ms, %zu frames, result=%d",
+                        i + 1, count, monotonic_milliseconds() - render_ms, frames, rc);
+            if (stats && !rc && pcm) {
+                size_t front, back;
+                int active = quiet_edges(pcm, frames, &front, &back);
+                le_log_info("ttsd: generated active=%d quiet_start_ms=%.1f quiet_end_ms=%.1f",
+                            active, 1000.0 * front / LE_TTS_BUS_RATE,
+                            1000.0 * back / LE_TTS_BUS_RATE);
+            }
+            pthread_mutex_lock(&lookahead.mutex);
+            if (generation == lookahead.generation && !lookahead.failed) {
+                if (rc == 0) {
+                    size_t slot = lookahead.write_index;
+                    lookahead.items[slot].pcm = pcm;
+                    lookahead.items[slot].frames = frames;
+                    lookahead.items[slot].request_end = i + 1 == count;
+                    snprintf(lookahead.items[slot].id,
+                             sizeof(lookahead.items[slot].id), "%s", id);
+                    lookahead.write_index = (slot + 1) % 8;
+                    ++lookahead.count;
+                    lookahead.queued_frames += frames;
+                    pcm = NULL;
+                } else {
+                    lookahead_abort_locked(1);
+                }
+            }
+            free(pcm);
+            pthread_cond_broadcast(&lookahead.ready);
+            pthread_mutex_unlock(&lookahead.mutex);
+            if (rc < 0)
+                break;
+        }
+        free_stream_phrases(phrases, count);
+        pthread_mutex_lock(&lookahead.mutex);
+        if (!count && generation == lookahead.generation)
+            lookahead_abort_locked(1);
+        lookahead.rendering = 0;
+        pthread_cond_broadcast(&lookahead.ready);
+        pthread_mutex_unlock(&lookahead.mutex);
+    }
+    return NULL;
+}
+
+static void *lookahead_writer(void *opaque)
+{
+    unsigned long marked_generation = ULONG_MAX, pace_generation = ULONG_MAX;
+    char marked_id[LE_TTS_REQUEST_ID_MAX] = "";
+    double next_write_ms = 0;
+    const size_t frame_bytes = LE_TTS_BUS_CHANNELS * sizeof(int16_t);
+    /* The device mixer consumes 2048-frame periods and may close the
+     * hardware when its 20 ms poll sees only half a period. Feed it by
+     * demand, with two periods of FIFO capacity, not a second clock. */
+    const int hardware_bus = !strcmp(announcement_bus_path(), LE_ANNOUNCEMENT_BUS);
+    const size_t lead_bytes = hardware_bus ? 2U * 2048U * frame_bytes :
+        LE_TTS_CHUNK_FRAMES * frame_bytes;
+    (void)opaque;
+    for (;;) {
+        int16_t *pcm;
+        size_t frames, offset = 0;
+        unsigned long generation;
+        int request_end;
+        double progress_ms;
+        char id[LE_TTS_REQUEST_ID_MAX];
+        pthread_mutex_lock(&lookahead.mutex);
+        while (!lookahead.count) {
+            if (lookahead.bus_fd >= 0 && !lookahead_busy_locked()) {
+                close(lookahead.bus_fd);
+                lookahead.bus_fd = -1;
+            }
+            pthread_cond_wait(&lookahead.ready, &lookahead.mutex);
+        }
+        pcm = lookahead.items[lookahead.read_index].pcm;
+        frames = lookahead.items[lookahead.read_index].frames;
+        request_end = lookahead.items[lookahead.read_index].request_end;
+        memcpy(id, lookahead.items[lookahead.read_index].id, sizeof(id));
+        generation = lookahead.generation;
+        lookahead.read_index = (lookahead.read_index + 1) % 8;
+        --lookahead.count;
+        lookahead.queued_frames -= frames;
+        lookahead.playing = 1;
+        pthread_cond_broadcast(&lookahead.ready);
+        pthread_mutex_unlock(&lookahead.mutex);
+        progress_ms = monotonic_milliseconds();
+        if (pace_generation != generation) {
+            pace_generation = generation;
+            next_write_ms = progress_ms;
+        }
+        while (offset < frames * frame_bytes) {
+            ssize_t written = -1;
+            size_t bytes = frames * frame_bytes - offset;
+            int error = EAGAIN;
+            double now = monotonic_milliseconds();
+            if (bytes > lead_bytes)
+                bytes = lead_bytes;
+            pthread_mutex_lock(&lookahead.mutex);
+            if (generation != lookahead.generation) {
+                pthread_mutex_unlock(&lookahead.mutex);
+                break;
+            }
+            if (hardware_bus || now >= next_write_ms) {
+                int buffered = 0;
+                if (lookahead.bus_fd < 0)
+                    lookahead.bus_fd = open(announcement_bus_path(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+                if (lookahead.bus_fd < 0) {
+                    error = errno;
+                } else if (ioctl(lookahead.bus_fd, FIONREAD, &buffered) < 0 || buffered < 0) {
+                    error = EIO; /* Fail closed if the sink cannot expose backlog. */
+                } else if ((size_t)buffered < lead_bytes) {
+                    size_t available = (lead_bytes - (size_t)buffered) / frame_bytes * frame_bytes;
+                    if (bytes > available)
+                        bytes = available;
+                    if (bytes) {
+                        written = write(lookahead.bus_fd, (char *)pcm + offset, bytes);
+                        error = errno;
+                    }
+                }
+            }
+            if (written > 0) {
+                progress_ms = monotonic_milliseconds();
+                /* Independent pacing only on private sinks. FIFO limits
+                 * do not include downstream audio-engine buffers. */
+                next_write_ms = progress_ms + (double)written * 1000.0 /
+                    ((double)LE_TTS_BUS_RATE * frame_bytes);
+                if (offset == 0 && (marked_generation != generation || strcmp(marked_id, id))) {
+                    mark_first_pcm(id);
+                    marked_generation = generation;
+                    snprintf(marked_id, sizeof(marked_id), "%s", id);
+                }
+                offset += (size_t)written;
+            } else if ((error != EAGAIN && error != EWOULDBLOCK && error != EINTR && error != ENXIO) ||
+                       now - progress_ms > stream_gap_budget_ms()) {
+                le_log_error("ttsd: lookahead bus failed or made no progress within budget");
+                lookahead_abort_locked(1);
+                pthread_mutex_unlock(&lookahead.mutex);
+                break;
+            }
+            pthread_mutex_unlock(&lookahead.mutex);
+            {
+                struct timespec delay = {0, 1000000L};
+                nanosleep(&delay, NULL);
+            }
+        }
+        free(pcm);
+        pthread_mutex_lock(&lookahead.mutex);
+        if (generation == lookahead.generation) {
+            lookahead.playing = 0;
+            if (request_end && offset == frames * frame_bytes)
+                ++lookahead.completed_requests;
+        }
+        pthread_cond_broadcast(&lookahead.ready);
+        pthread_mutex_unlock(&lookahead.mutex);
+    }
+    return NULL;
+}
+
+static int lookahead_start(struct tts_engine *engine)
+{
+    const char *value = getenv("LE_TTS_LOOKAHEAD");
+    const char *streaming = getenv("LE_TTS_STREAMING");
+    if (!value || strcmp(value, "1") || !in_process_synthesis_enabled())
+        return 0;
+    if (!streaming || strcmp(streaming, "1"))
+        return 0;
+#ifdef LE_TTSD_ENGINE_WYOMING
+    return 0; /* Remote streaming keeps its original handshake/transport. */
+#endif
+    lookahead.engine = engine;
+    if (pthread_create(&lookahead.producer, NULL, lookahead_producer, NULL) != 0 ||
+        pthread_create(&lookahead.writer, NULL, lookahead_writer, NULL) != 0)
+        return -1;
+    lookahead.enabled = 1;
+    le_log_info("ttsd: bounded async lookahead enabled (one model owner, 4 s target, 8 items, 30 s/item cap)");
+    return 0;
+}
+
 static int handle_request(struct tts_engine *engine, char *message,
                           char *response, size_t response_size)
 {
@@ -1369,6 +1726,20 @@ static int handle_request(struct tts_engine *engine, char *message,
         return response_error(response, response_size, 0, "malformed request");
     le_log_debug("ttsd: cmd=\"%s\" id=%lu", command, id);
 
+    if (!strcmp(command, "status") && lookahead.enabled) {
+        char data[256];
+        pthread_mutex_lock(&lookahead.mutex);
+        snprintf(data, sizeof(data),
+                 "{\"speaking\":%s,\"engine\":\"%s\",\"lookahead\":true,"
+                 "\"accepts_next\":%s,\"failed\":%s,\"queued_items\":%zu,"
+                 "\"queued_frames\":%zu,\"completed_requests\":%lu}",
+                 lookahead_busy_locked() ? "true" : "false", LE_TTSD_ENGINE_NAME,
+                 !lookahead.pending && !lookahead.failed ? "true" : "false",
+                 lookahead.failed ? "true" : "false", lookahead.count,
+                 lookahead.queued_frames, lookahead.completed_requests);
+        pthread_mutex_unlock(&lookahead.mutex);
+        return response_ok(response, response_size, id, data);
+    }
     if (!strcmp(command, "status")) {
         char data[128];
         (void)snprintf(data, sizeof(data),
@@ -1378,7 +1749,7 @@ static int handle_request(struct tts_engine *engine, char *message,
                        LE_TTSD_ENGINE_NAME);
         return response_ok(response, response_size, id, data);
     }
-    if (!strcmp(command, "speak")) {
+    if (!strcmp(command, "speak") || !strcmp(command, "enqueue_speech")) {
         char request_id[LE_TTS_REQUEST_ID_MAX] = "";
 
         if (json_string(message, "text", text, sizeof(text)) < 0)
@@ -1393,6 +1764,25 @@ static int handle_request(struct tts_engine *engine, char *message,
              !valid_request_id(request_id)))
             return response_error(response, response_size, id,
                                   "invalid request_id");
+        if (lookahead.enabled) {
+            int accepted;
+            if (!strcmp(command, "speak"))
+                lookahead_cancel();
+            pthread_mutex_lock(&lookahead.mutex);
+            accepted = !lookahead.pending && !lookahead.failed;
+            if (accepted) {
+                snprintf(lookahead.text, sizeof(lookahead.text), "%s", text);
+                snprintf(lookahead.id, sizeof(lookahead.id), "%s", request_id);
+                lookahead.pending = 1;
+                pthread_cond_broadcast(&lookahead.ready);
+            }
+            pthread_mutex_unlock(&lookahead.mutex);
+            if (!accepted)
+                return response_error(response, response_size, id, "speech queue full");
+            return response_ok(response, response_size, id, "{\"speaking\":true}");
+        }
+        if (!strcmp(command, "enqueue_speech"))
+            return response_error(response, response_size, id, "lookahead disabled");
         if (in_process_synthesis_enabled()
                 ? queue_in_process_speech(text, request_id) < 0
                 : start_speech(engine, text, request_id) < 0)
@@ -1403,6 +1793,7 @@ static int handle_request(struct tts_engine *engine, char *message,
     if (!strcmp(command, "render")) {
         char path[512];
         size_t frames = 0;
+        int render_rc;
 
         if (json_string(message, "text", text, sizeof(text)) < 0 || !text[0])
             return response_error(response, response_size, id,
@@ -1411,7 +1802,20 @@ static int handle_request(struct tts_engine *engine, char *message,
             !render_path_allowed(path))
             return response_error(response, response_size, id,
                                   "path must be under /run/libreecho/");
-        if (render_to_file(engine, text, path, &frames) < 0)
+        /* Preserve idle Simulation-page rendering without a second engine or
+         * concurrent access to native model state. Also exclude an obsolete
+         * cancelled inference which has not returned yet. */
+        if (lookahead.enabled) {
+            pthread_mutex_lock(&lookahead.mutex);
+            if (lookahead.rendering || lookahead_busy_locked()) {
+                pthread_mutex_unlock(&lookahead.mutex);
+                return response_error(response, response_size, id, "speech engine busy");
+            }
+        }
+        render_rc = render_to_file(engine, text, path, &frames);
+        if (lookahead.enabled)
+            pthread_mutex_unlock(&lookahead.mutex);
+        if (render_rc < 0)
             return response_error(response, response_size, id,
                                   "synthesis failed");
         {
@@ -1424,6 +1828,9 @@ static int handle_request(struct tts_engine *engine, char *message,
         }
     }
     if (!strcmp(command, "stop_speech")) {
+        if (lookahead.enabled)
+            lookahead_cancel();
+        g_pending_speech = 0;
         kill_active_child();
         return response_ok(response, response_size, id, "{\"speaking\":false}");
     }
@@ -1615,6 +2022,9 @@ int main(int argc, char **argv)
     }
     le_log_info("ttsd: listening on %s", socket_path);
 
+    if (lookahead_start(engine) < 0)
+        return EXIT_FAILURE;
+
     while (!g_stop) {
         struct pollfd pollfds[1 + LE_TTS_MAX_CLIENTS];
         int poll_to_client[1 + LE_TTS_MAX_CLIENTS];
@@ -1704,6 +2114,10 @@ int main(int argc, char **argv)
         close_client(&clients[i]);
     close(listen_fd);
     (void)unlink(socket_path);
+    /* Native inference is not pthread-cancellable. Process exit terminates
+     * the sole engine owner without racing destruction against inference. */
+    if (lookahead.enabled)
+        _exit(EXIT_SUCCESS);
     tts_engine_destroy(engine);
     return EXIT_SUCCESS;
 }
