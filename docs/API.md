@@ -3189,7 +3189,8 @@ other methods return `405`.
     "time_synced": true,
     "volume": 64,
     "muted": false,
-    "server": "Music Assistant"
+    "server": "Music Assistant",
+    "server_url": null
   },
   "error": null
 }
@@ -3204,7 +3205,9 @@ player: `volume` is `null` while it is not running, `server` is the connected
 server's JSON-escaped name or `null`, and `paired` is true when that server
 connected with a stored pairing. `unpaired_access` is the play-without-pairing
 choice (see `PUT /api/v1/sendspin/unpaired-access`); it is kept while the player
-is stopped. Status never contains pairing material.
+is stopped. `server_url` is the owner's static Sendspin server address (see
+`PUT /api/v1/sendspin/server`): `null` when unset, and it is kept while the
+player is stopped. Status never contains pairing material.
 
 Sendspin volume is the device volume: a server volume change is applied like
 the volume buttons, and local changes are reported back to the server. A
@@ -3261,6 +3264,27 @@ and the CSRF header.
 
 - **501** — this image has no Sendspin player.
 - **503** — the reset could not be applied.
+
+#### PUT /api/v1/sendspin/server
+
+Sets the owner's static Sendspin server address. When set, the player dials
+this address outbound (`ws://` or `wss://`, host with optional port and path,
+printable ASCII, at most 255 characters) instead of only waiting to be
+discovered; it re-dials the address after a disconnect. The inbound listener
+and the mDNS advertisement stay on, and pairing works as usual over the
+outbound connection. An empty `url` clears the setting and returns the player
+to discovery only. The address is stored by the supervisor and applied by
+restarting the player when it is running. Requires authentication and the CSRF
+header.
+
+**Response:**
+```json
+{ "ok": true, "data": { "server_url": "ws://10.0.20.5:8927/sendspin" }, "error": null }
+```
+
+- **400** — the body has no string `url`, or the address is invalid.
+- **501** — this image has no Sendspin player.
+- **503** — the setting could not be stored.
 
 #### PUT /api/v1/integrations
 

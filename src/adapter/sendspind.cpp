@@ -76,6 +76,10 @@ constexpr int64_t kEngineOutputHoldMarginUs = 1000000;
 
 // How often the device volume is checked for local changes.
 constexpr int kVolumePollMs = 250;
+// Re-dial backoff for a configured --server-url: the SDK does not auto-reconnect
+// an outbound connection, so the loop re-issues connect_to() on this schedule.
+constexpr uint64_t kServerRetryMinMs = 5000;
+constexpr uint64_t kServerRetryMaxMs = 60000;
 
 void on_signal(int) { g_stop = 1; }
 #endif
@@ -107,6 +111,10 @@ void usage(std::FILE* out) {
         "  --unpaired-access on|off play without pairing (--run): on accepts servers\n"
         "                            that have not paired, off (default) requires pairing;\n"
         "                            the choice is stored in --state-file when given\n"
+        "  --server-url URL          dial this Sendspin server outbound (--run): the player\n"
+        "                            connects to ws://host[:port]/sendspin (wss:// allowed)\n"
+        "                            and re-dials it after a disconnect; the inbound listener\n"
+        "                            and the mDNS advertisement stay on\n"
         "  --dev-allow-unpaired      DEVELOPMENT ONLY: accept unpaired (Sentinel)\n"
         "                            servers; anyone on the LAN can stream audio\n",
         LE_AUDIO_SINK_DEFAULT_SOCKET_PATH, kSessionMaxOpTimeoutMs,
@@ -133,6 +141,8 @@ struct Options {
     std::string control_socket = "/run/libreecho/sendspin.sock";
     // Owner choice from the Web UI: -1 leaves the stored setting alone, 0 or 1 is applied.
     int unpaired_access = -1;
+    // Owner-set static server address (Web UI): empty means discovery only.
+    std::string server_url;
     // Development only. Never set by the shipped service definition.
     bool dev_allow_unpaired = false;
 };
@@ -218,6 +228,12 @@ int parse_args(int argc, char** argv, Options* opts) {
                 return 2;
             }
             opts->unpaired_access = std::strcmp(value, "on") == 0 ? 1 : 0;
+        } else if (std::strcmp(a, "--server-url") == 0) {
+            if (!need(&value) || *value == '\0') {
+                std::fprintf(stderr, "sendspind: --server-url needs a value\n");
+                return 2;
+            }
+            opts->server_url = value;
         } else if (std::strcmp(a, "--dev-allow-unpaired") == 0) {
             opts->dev_allow_unpaired = true;
         } else {
@@ -233,6 +249,21 @@ int parse_args(int argc, char** argv, Options* opts) {
     if (opts->unpaired_access >= 0 && !opts->run) {
         std::fprintf(stderr, "sendspind: --unpaired-access applies only to --run\n");
         return 2;
+    }
+    if (!opts->server_url.empty()) {
+        const bool ws = opts->server_url.compare(0, 5, "ws://") == 0;
+        const bool wss = opts->server_url.compare(0, 6, "wss://") == 0;
+        if (!opts->run) {
+            std::fprintf(stderr, "sendspind: --server-url applies only to --run\n");
+            return 2;
+        }
+        if (opts->server_url.size() >= 512 || (!ws && !wss) ||
+            opts->server_url.find_first_of(" \t\r\n") != std::string::npos) {
+            std::fprintf(stderr,
+                         "sendspind: --server-url must be ws:// or wss:// host[:port][/path], "
+                         "without spaces, under 512 characters\n");
+            return 2;
+        }
     }
     if (opts->unpaired_access >= 0 && opts->dev_allow_unpaired) {
         std::fprintf(stderr, "sendspind: --unpaired-access and --dev-allow-unpaired are mutually exclusive\n");
@@ -426,6 +457,12 @@ int run_companion(const Options& opts) {
         session.disconnect();
         return 1;
     }
+    // A configured server address is dialled outbound once at start; the loop
+    // below re-issues connect_to() with a bounded backoff while it stays down.
+    uint64_t server_retry_ms = kServerRetryMinMs;
+    uint64_t server_next_retry_ms = 0;
+    if (!opts.server_url.empty())
+        client.connect_to(opts.server_url);
     if (!opts.quiet) {
         std::fprintf(stdout,
                      "sendspind: running engine=%s port=%u (SIGINT/SIGTERM to stop)\n",
@@ -490,6 +527,21 @@ int run_companion(const Options& opts) {
 
     auto next_volume_poll = std::chrono::steady_clock::now();
     while (!g_stop) {
+        const uint64_t now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        // The SDK sets auto_reconnect(false) on outbound connections, so a
+        // configured server address is re-dialled here until it comes back.
+        if (!opts.server_url.empty()) {
+            if (client.is_connected()) {
+                server_retry_ms = kServerRetryMinMs;
+            } else if (now_ms >= server_next_retry_ms) {
+                client.connect_to(opts.server_url);
+                server_next_retry_ms = now_ms + server_retry_ms;
+                if (server_retry_ms < kServerRetryMaxMs)
+                    server_retry_ms *= 2;
+            }
+        }
         client.loop();
         listener.pump_feedback();
         control.poll(handle_control);
