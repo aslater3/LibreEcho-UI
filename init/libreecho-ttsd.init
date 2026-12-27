@@ -141,6 +141,7 @@ start_service() {
         export LE_TTS_WYOMING_URI=$ENDPOINT
         export LE_TTS_WYOMING_VOICE=$VOICE
         LE_TTS_IN_PROCESS=${LE_TTS_IN_PROCESS:-0}
+        LE_TTS_LOOKAHEAD=0
         ARGS=${ARGS:---foreground --socket $SOCKET --model-dir $ENDPOINT --voice $VOICE}
     else
         mount_runtime || return 1
@@ -159,6 +160,9 @@ start_service() {
     export LE_TTS_THREADS
     export LE_TTS_STREAMING=${LE_TTS_STREAMING:-1}
     export LE_TTS_IN_PROCESS=${LE_TTS_IN_PROCESS:-1}
+    # Experimental until hardware cancellation/backlog is verified. Keep the
+    # existing serial path unless explicitly opted into native lookahead.
+    export LE_TTS_LOOKAHEAD=${LE_TTS_LOOKAHEAD:-0}
     export LE_TTS_CPU_BOOST=${LE_TTS_CPU_BOOST:-1}
     mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")" "$(dirname "$SOCKET")"
     if command -v start-stop-daemon >/dev/null 2>&1; then
