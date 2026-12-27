@@ -286,10 +286,38 @@ def runtime_gating(root):
             assert not response['ok'], response
         finally:
             daemon.close()
+    service_defaults()
+    print('runtime gating: standalone, opt-out, Wyoming, fork and nonstreaming off; native service on: ok', flush=True)
+
+
+def service_defaults():
+    # Run the real start path up to the environment handoff, never the daemon.
     init = Path('init/libreecho-ttsd.init').read_text()
-    assert 'LE_TTS_LOOKAHEAD=${LE_TTS_LOOKAHEAD:-0}' in init
-    assert 'LE_TTS_LOOKAHEAD=0' in init  # custom Wyoming branch
-    print('runtime gating: absent/off flag, fork mode, nonstreaming disabled; init defaults off: ok', flush=True)
+    start = init[init.index('start_service() {'):init.index('    mkdir -p ', init.index('start_service() {'))]
+    probe = '''
+is_running() { return 1; }
+config_string() { case "$1" in voice_pipeline_mode) echo "$mode";; tts_wyoming_uri) echo tcp://localhost:10200;; *) echo "$2";; esac; }
+mount_runtime() { :; }
+selected_voice() { echo southern-female; }
+tts_threads() { echo 3; }
+DAEMON=/bin/true WYOMING_DAEMON=/bin/true SOCKET=unused MODEL_ROOT=.
+''' + start + '''
+    sh -c 'echo "$LE_TTS_LOOKAHEAD:$LE_TTS_NORMALIZE"'
+}
+start_service
+'''
+    with tempfile.TemporaryDirectory() as root:
+        model = Path(root, 'southern-female')
+        (model / 'espeak-ng-data').mkdir(parents=True)
+        for name in ('model.onnx', 'tokens.txt'):
+            (model / name).touch()
+        for mode, flags, expected in [('local', {}, '1:0'),
+                                      ('local', {'LE_TTS_LOOKAHEAD': '0'}, '0:0'),
+                                      ('local', {'LE_TTS_NORMALIZE': '1'}, '1:1'),
+                                      ('custom', {'LE_TTS_LOOKAHEAD': '1'}, '0:0')]:
+            result = subprocess.check_output(['sh', '-ec', probe], cwd=root, text=True,
+                                             env={'PATH': '/usr/bin:/bin', 'mode': mode, **flags})
+            assert result.strip() == expected, (mode, flags, result)
 
 
 if __name__ == '__main__':

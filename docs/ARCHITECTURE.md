@@ -131,8 +131,12 @@ native timer replies. The experimental local assistant setting
 `LE_AGENT_TTS_NATURAL=1` waits for sentence punctuation, newlines or a long
 clause boundary rather than cutting a phrase at a word count. Aggregate mode
 takes precedence. A span beyond the existing segment limit fails explicitly.
-Native `LE_TTS_LOOKAHEAD=1` overlaps one in-process synthesis engine and a
-bounded PCM writer; it requires streaming and stays off for Wyoming. To measure
+Service startup enables native `LE_TTS_LOOKAHEAD=1` by default: one in-process
+synthesis engine prepares speech while a bounded PCM writer plays it. Set
+`LE_TTS_LOOKAHEAD=0` for serial playback. Wyoming, forked and non-streaming
+paths do not use lookahead. Gain normalisation is a separate service opt-in
+(`LE_TTS_NORMALIZE=1`). Direct daemon launches still need explicit lookahead.
+To measure
 rather than trim generated quiet, set `LE_TTS_QUIET_STATS=1` on that daemon.
 The log contains edge durations at a 5 ms resolution, not transcripts or audio.
 Keep these separate from FIFO starvation and listener-measured pauses.
