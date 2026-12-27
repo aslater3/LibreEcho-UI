@@ -49,7 +49,9 @@ int main(void)
         "what time is it tomorrow", "don't tell me the time", "do not tell me the time",
         "set a timer for five minutes", "what time is my alarm", "how much time is left",
         "what is a date", "what date is Christmas", "what time is it and play music",
-        "translate what time is it", "what day was it yesterday", "stop", "update"};
+        "translate what time is it", "what day was it yesterday", "stop", "update",
+        "'what time is it'", "\xe2\x80\x98what time is it\xe2\x80\x99",
+        "what 'time' is it", "what time is it''"};
     char oversized[256];
     char directory[192], path[224];
     FILE *config;

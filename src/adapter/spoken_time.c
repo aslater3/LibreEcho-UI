@@ -41,9 +41,18 @@ enum le_clock_intent le_clock_intent_parse(const char *text)
         return LE_CLOCK_INTENT_NONE;
     for (i = 0; text[i]; ++i) {
         unsigned char ch = (unsigned char)text[i];
-        if (ch == '\'')
+        /* Only contractions/possessives may lose an apostrophe. Removing
+         * quotation marks would turn a quoted question into a local action. */
+        if (ch == '\'') {
+            if (!i || !isalpha((unsigned char)text[i - 1]) ||
+                !isalpha((unsigned char)text[i + 1]))
+                return LE_CLOCK_INTENT_NONE;
             continue;
+        }
         if (!strncmp(text + i, "\xe2\x80\x99", 3)) {
+            if (!i || !isalpha((unsigned char)text[i - 1]) ||
+                !isalpha((unsigned char)text[i + 3]))
+                return LE_CLOCK_INTENT_NONE;
             i += 2;
             continue;
         }
