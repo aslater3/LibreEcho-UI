@@ -199,6 +199,38 @@ class SendspinService(unittest.TestCase):
         self.assertTrue(wait(lambda: self.running_player() not in (None, first)),
                         're-enable did not start a fresh player')
 
+    def test_server_address_setting(self):
+        self.start('--sendspin-on-start')
+        self.assertTrue(wait(lambda: self.running_player() is not None), 'player never started')
+        # Unset: status reports an empty address and the player gets no flag.
+        self.assertEqual(self.status()['sendspin_server_url'], '')
+        self.assertNotIn('--server-url', self.starts()[-1])
+
+        url = 'ws://10.0.20.5:8927/sendspin'
+        first = self.running_player()
+        self.assertTrue(call(self.sock, 'set_sendspin_server', {'url': url})['ok'])
+        self.assertTrue(wait(lambda: self.running_player() not in (None, first)),
+                        'setting did not restart the player')
+        self.assertEqual(self.status()['sendspin_server_url'], url)
+        args = self.starts()[-1].split()[1:]
+        self.assertIn('--server-url', args)
+        self.assertEqual(args[args.index('--server-url') + 1], url)
+        self.assertEqual((self.run_dir / 'sendspin-state.server').read_text(), url + '\n')
+
+        # Invalid addresses are refused and leave the setting untouched.
+        self.assertFalse(call(self.sock, 'set_sendspin_server', {'url': 'http://x'})['ok'])
+        self.assertFalse(call(self.sock, 'set_sendspin_server', {'enabled': True})['ok'])
+        self.assertEqual(self.status()['sendspin_server_url'], url)
+
+        # An empty address clears the setting; the player restarts without the flag.
+        second = self.running_player()
+        self.assertTrue(call(self.sock, 'set_sendspin_server', {'url': ''})['ok'])
+        self.assertTrue(wait(lambda: self.running_player() not in (None, second)),
+                        'clearing did not restart the player')
+        self.assertEqual(self.status()['sendspin_server_url'], '')
+        self.assertNotIn('--server-url', self.starts()[-1])
+        self.assertFalse((self.run_dir / 'sendspin-state.server').exists())
+
     def test_airplay_receiver_toggle_leaves_player_running(self):
         self.start('--sendspin-on-start')
         self.assertTrue(wait(lambda: self.running_player() is not None))

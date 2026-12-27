@@ -2926,6 +2926,8 @@ static int sendspin(struct le_backend *b, struct le_sendspin_state *o)
     (void)json_get_bool(response, "sendspin_running", &o->running);
     /* The owner's setting is kept by the supervisor, so it reads even while stopped. */
     (void)json_get_bool(response, "sendspin_unpaired_access", &o->unpaired_access);
+    (void)json_get_string(response, "sendspin_server_url", o->server_url,
+                          sizeof(o->server_url));
     if (!o->running ||
         adapter_command(LE_SENDSPIN_SOCK, "status", NULL, response,
                         sizeof(response)) != LE_OK)
@@ -2987,6 +2989,19 @@ static int sendspin_set_unpaired(struct le_backend *b, int enabled)
         return LE_INVALID;
     snprintf(args, sizeof(args), "{\"enabled\":%s}", enabled ? "true" : "false");
     return adapter_json_command(LE_ADAPTER_AIRPLAY_SOCK, "set_sendspin_unpaired", args);
+}
+
+/* Stores the owner's static Sendspin server address (empty clears it) with the
+ * supervisor, which applies it by restarting the player. */
+static int sendspin_set_server(struct le_backend *b, const char *url)
+{
+    char args[320], escaped[288];
+    (void)b;
+    if (!url || strlen(url) >= sizeof(escaped))
+        return LE_INVALID;
+    json_escape(escaped, sizeof(escaped), url);
+    snprintf(args, sizeof(args), "{\"url\":\"%s\"}", escaped);
+    return adapter_json_command(LE_ADAPTER_AIRPLAY_SOCK, "set_sendspin_server", args);
 }
 
 static int playback(struct le_backend *b, struct le_playback_state *o)
@@ -3596,7 +3611,8 @@ static const struct le_backend_ops ops = {
     timer_sunrise_get, timer_sunrise_set,
     sendspin_set_unpaired,
     do_not_disturb,
-    owner_eq, speaker_boost
+    owner_eq, speaker_boost,
+    sendspin_set_server
 };
 
 int le_linux_create(struct le_backend *b, const char *cfg)

@@ -2705,7 +2705,7 @@
      "Integrations"
     ],
     "summary": "Read Sendspin player status",
-    "description": "Status of the Sendspin player (Music Assistant multiroom). installed: the audio feature carries the player; enabled: integrations bit 64; state is unavailable, disabled, starting, waiting (listening and discoverable, no server), connected or playing. listening, discoverable, connected, paired, streaming and time_synced come from the running player; volume is null while it is not running; unpaired_access is the owner's play-without-pairing choice (off by default), kept even while the player is stopped; server is the connected server's JSON-escaped name or null. Never contains pairing material. Read-only; other methods receive 405.",
+    "description": "Status of the Sendspin player (Music Assistant multiroom). installed: the audio feature carries the player; enabled: integrations bit 64; state is unavailable, disabled, starting, waiting (listening and discoverable, no server), connected or playing. listening, discoverable, connected, paired, streaming and time_synced come from the running player; volume is null while it is not running; unpaired_access is the owner's play-without-pairing choice (off by default), kept even while the player is stopped; server is the connected server's JSON-escaped name or null; server_url is the owner's static Sendspin server address or null when unset, kept even while the player is stopped. Never contains pairing material. Read-only; other methods receive 405.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -2819,6 +2819,40 @@
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
+     },
+     "403": {
+      "$ref": "#/components/responses/Error"
+     },
+     "405": {
+      "$ref": "#/components/responses/Error"
+     },
+     "501": {
+      "$ref": "#/components/responses/Error"
+     },
+     "503": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/sendspin/server": {
+   "put": {
+    "tags": [
+     "Integrations"
+    ],
+    "summary": "Set the static Sendspin server address",
+    "description": "Sets the owner's static Sendspin server address. When set, the player dials this address outbound (ws:// or wss://, at most 255 printable ASCII characters) instead of only waiting to be discovered, and re-dials it after a disconnect; the inbound listener and the mDNS advertisement stay on. An empty url clears the setting. Stored by the supervisor and applied by restarting the player when it is running. Returns data.server_url. Authenticated and CSRF-checked like every changing request; 400 for a body without a string url or an invalid address, 501 when the image has no Sendspin player, 503 when the setting could not be stored.",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Csrf"
+     }
+    ],
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Success"
+     },
+     "400": {
+      "$ref": "#/components/responses/Error"
      },
      "403": {
       "$ref": "#/components/responses/Error"

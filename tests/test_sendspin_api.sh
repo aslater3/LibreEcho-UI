@@ -107,6 +107,17 @@ jcheck "status shows on" '.data.unpaired_access == true' "$URL/api/v1/sendspin"
 jcheck "unpaired-access off" '.data.unpaired_access == false' -X PUT "$URL/api/v1/sendspin/unpaired-access" -H "$AUTH" -H "$JSON" --data '{"enabled":false}'
 jcheck "status shows off" '.data.unpaired_access == false' "$URL/api/v1/sendspin"
 
+echo "== static server address =="
+jcheck "status unset by default" '.data.server_url == null' "$URL/api/v1/sendspin"
+check "server without CSRF" 403 -X PUT "$URL/api/v1/sendspin/server" --data '{"url":"ws://10.0.20.5:8927/sendspin"}'
+check "server GET" 405 "$URL/api/v1/sendspin/server"
+check "server missing field" 400 -X PUT "$URL/api/v1/sendspin/server" -H "$AUTH" -H "$JSON" --data '{}'
+check "server non-string" 400 -X PUT "$URL/api/v1/sendspin/server" -H "$AUTH" -H "$JSON" --data '{"url":5}'
+jcheck "server set" '.data.server_url == "ws://10.0.20.5:8927/sendspin"' -X PUT "$URL/api/v1/sendspin/server" -H "$AUTH" -H "$JSON" --data '{"url":"ws://10.0.20.5:8927/sendspin"}'
+jcheck "status shows address" '.data.server_url == "ws://10.0.20.5:8927/sendspin"' "$URL/api/v1/sendspin"
+jcheck "server cleared" '.data.server_url == ""' -X PUT "$URL/api/v1/sendspin/server" -H "$AUTH" -H "$JSON" --data '{"url":""}'
+jcheck "status unset after clear" '.data.server_url == null' "$URL/api/v1/sendspin"
+
 echo "== forget paired servers =="
 check "unpair without CSRF" 403 -X POST "$URL/api/v1/sendspin/unpair"
 check "unpair GET" 405 "$URL/api/v1/sendspin/unpair"

@@ -688,10 +688,23 @@ async function sendspinDetail(){
     <div class="button-row"><button class="secondary-btn" id="sendspin-pair">Show pairing token</button><button class="secondary-btn" id="sendspin-unpair">Forget paired servers</button></div>
     <label class="sound-row${s.unpaired_access?' on':''}"><input type="checkbox" id="sendspin-unpaired"${s.unpaired_access?' checked':''}> Play without pairing (off)</label>
     <p class="muted">When on, any Music Assistant server on your network can play to this speaker, including ones that have not paired. Paired servers work either way.</p>
+    <label class="field"><span>Sendspin server address (optional). When set, this speaker dials that server instead of waiting to be discovered, e.g. ws://10.0.20.5:8927/sendspin. Leave empty for discovery only.</span><input id="sendspin-server" autocomplete="off" spellcheck="false" placeholder="ws://host:8927/sendspin" value="${esc(s.server_url||'')}"></label>
+    <div class="button-row"><button class="secondary-btn" id="sendspin-server-save">Save server address</button></div>
     <div id="sendspin-token" hidden></div>`;
   $('#sendspin-pair').onclick=showSendspinToken;
   $('#sendspin-unpair').onclick=forgetSendspinServers;
   $('#sendspin-unpaired').onchange=setSendspinUnpaired;
+  $('#sendspin-server-save').onclick=saveSendspinServer;
+}
+/* Owner's static Sendspin server address. An empty value clears it and goes
+   back to discovery only. */
+async function saveSendspinServer(){
+  const box=$('#sendspin-server');
+  const url=(box?box.value:'').trim();
+  try{await api('/sendspin/server',{method:'PUT',body:JSON.stringify({url})});}
+  catch(e){toast(e.message,true);return;}
+  toast(url?'Sendspin server address saved':'Sendspin server address cleared');
+  await sendspinDetail();
 }
 /* Owner's play-without-pairing switch. Turning it on is confirmed first; the
    box is put back if the change is refused. */

@@ -494,6 +494,50 @@ static int json_bool(const char *json, const char *key, int *value)
     return -1;
 }
 
+/* Minimal string getter for adapter arguments: the value must be a quoted
+ * string; \" and \\ are unescaped, anything else is copied verbatim. */
+static int json_string(const char *json, const char *key, char *out, size_t size)
+{
+    char needle[64];
+    const char *p;
+    int needle_length;
+    size_t n = 0;
+
+    if (!out || size == 0)
+        return -1;
+    needle_length = snprintf(needle, sizeof(needle), "\"%s\"", key);
+    if (needle_length < 0 || (size_t)needle_length >= sizeof(needle))
+        return -1;
+    p = strstr(json, needle);
+    if (!p)
+        return -1;
+    p = strchr(p + needle_length, ':');
+    if (!p)
+        return -1;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+        ++p;
+    if (*p != '"')
+        return -1;
+    ++p;
+    out[0] = '\0';
+    while (*p && *p != '"') {
+        char c = *p;
+        if (c == '\\' && p[1] && (p[1] == '"' || p[1] == '\\')) {
+            c = p[1];
+            ++p;
+        }
+        if (n + 1 >= size)
+            return -1;
+        out[n++] = c;
+        out[n] = '\0';
+        ++p;
+    }
+    if (*p != '"')
+        return -1;
+    return 0;
+}
+
 static const char *bounded_find(const char *haystack, size_t haystack_length,
                                 const char *needle, size_t needle_length)
 {
@@ -1532,6 +1576,96 @@ static int sendspin_unpaired_access(const struct airplay_ctx *ctx)
     return sendspin_unpaired_setting(ctx) == 1;
 }
 
+#define SENDSPIN_SERVER_MAX 256
+
+/* The owner's static server address, one plain file beside the state file:
+ * unset when the file is absent. When set, the player dials it outbound
+ * instead of waiting to be discovered; the inbound listener and the mDNS
+ * advertisement stay on. */
+static int sendspin_server_setting(const struct airplay_ctx *ctx, char *out, size_t size)
+{
+    char path[sizeof(ctx->sendspin_state) + 16];
+    ssize_t n;
+    int fd;
+
+    if (snprintf(path, sizeof(path), "%s.server", ctx->sendspin_state) >= (int)sizeof(path))
+        return -1;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return -1;
+    n = read(fd, out, size - 1);
+    close(fd);
+    if (n < 0)
+        return -1;
+    out[n] = '\0';
+    /* The file holds one line; drop the newline. */
+    if (n > 0 && out[n - 1] == '\n')
+        out[--n] = '\0';
+    return (int)n;
+}
+
+/* A Sendspin WebSocket URL: ws:// or wss:// host[:port][/path], printable
+ * ASCII only, at most SENDSPIN_SERVER_MAX-1 characters. */
+static int sendspin_server_url_valid(const char *url)
+{
+    size_t n;
+    const unsigned char *p;
+
+    n = strlen(url);
+    if (n == 0 || n >= SENDSPIN_SERVER_MAX)
+        return 0;
+    if (strncmp(url, "ws://", 5) != 0 && strncmp(url, "wss://", 6) != 0)
+        return 0;
+    for (p = (const unsigned char *)url; *p; ++p)
+        if (*p < 0x20 || *p > 0x7e)
+            return 0;
+    return 1;
+}
+
+/* Stores the address atomically, then restarts the player so it applies. An
+ * empty url clears the setting. */
+static int sendspin_set_server(struct airplay_ctx *ctx, const char *url)
+{
+    char path[sizeof(ctx->sendspin_state) + 16], temp[sizeof(ctx->sendspin_state) + 20];
+    size_t length;
+    int fd;
+
+    if (snprintf(path, sizeof(path), "%s.server", ctx->sendspin_state) >= (int)sizeof(path) ||
+        snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp))
+        return -1;
+    if (url[0] == '\0') {
+        if (unlink(path) != 0 && errno != ENOENT)
+            return -1;
+        if (ctx->sendspin_pid > 0) {
+            stop_child(&ctx->sendspin_pid);
+            le_log_info("airplayd: Sendspin player stopped to clear the server address");
+        }
+        return 0;
+    }
+    if (!sendspin_server_url_valid(url))
+        return -1;
+    length = strlen(url);
+    fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    if (write(fd, url, length) != (ssize_t)length || write(fd, "\n", 1) != 1 ||
+        fsync(fd) != 0) {
+        close(fd);
+        unlink(temp);
+        return -1;
+    }
+    close(fd);
+    if (rename(temp, path) != 0) {
+        unlink(temp);
+        return -1;
+    }
+    if (ctx->sendspin_pid > 0) {
+        stop_child(&ctx->sendspin_pid);
+        le_log_info("airplayd: Sendspin player stopped to apply the server address");
+    }
+    return 0;
+}
+
 /* Stores the choice atomically, then restarts the player so it applies. */
 static int sendspin_set_unpaired(struct airplay_ctx *ctx, int enabled)
 {
@@ -1580,13 +1714,31 @@ static pid_t spawn_sendspin(const struct airplay_ctx *ctx)
     if (pid != 0)
         return pid;
     setting = sendspin_unpaired_setting(ctx);
-    if (setting < 0)
-        execl(path, path, "--run", "--quiet", "--name", name,
-              "--state-file", ctx->sendspin_state, (char *)NULL);
-    else
-        execl(path, path, "--run", "--quiet", "--name", name,
-              "--state-file", ctx->sendspin_state,
-              "--unpaired-access", setting ? "on" : "off", (char *)NULL);
+    {
+        char url[SENDSPIN_SERVER_MAX];
+        const int have_url = sendspin_server_setting(ctx, url, sizeof(url)) > 0;
+        char *argv[12];
+        int n = 0;
+        argv[n++] = path;
+        argv[n++] = (char *)"--run";
+        argv[n++] = (char *)"--quiet";
+        argv[n++] = (char *)"--name";
+        argv[n++] = name;
+        argv[n++] = (char *)"--state-file";
+        argv[n++] = ctx->sendspin_state;
+        if (setting >= 0) {
+            argv[n++] = (char *)"--unpaired-access";
+            argv[n++] = (char *)(setting ? "on" : "off");
+        }
+        /* An unset address passes no --server-url, so a payload that predates
+         * the option still starts. */
+        if (have_url) {
+            argv[n++] = (char *)"--server-url";
+            argv[n++] = url;
+        }
+        argv[n] = NULL;
+        execv(path, argv);
+    }
     _exit(127);
 }
 
@@ -1885,6 +2037,14 @@ static int request(struct airplay_ctx *ctx, char *message,
             return le_adapter_respond_err(response, response_size, id,
                                           "status response overflow");
         used = (size_t)length;
+        {
+            char url[SENDSPIN_SERVER_MAX];
+            const int have_url = sendspin_server_setting(ctx, url, sizeof(url)) > 0;
+            if (json_append_raw(data, sizeof(data), &used, ",\"sendspin_server_url\":") < 0 ||
+                json_append_string(data, sizeof(data), &used, have_url ? url : "") < 0)
+                return le_adapter_respond_err(response, response_size, id,
+                                              "status response overflow");
+        }
         if (metadata_append_status(ctx, data, sizeof(data), &used) < 0 ||
             json_append_raw(data, sizeof(data), &used, "}") < 0)
             return le_adapter_respond_err(response, response_size, id,
@@ -1926,6 +2086,20 @@ static int request(struct airplay_ctx *ctx, char *message,
         sendspin_poll(ctx);
         le_log_info("airplayd: Sendspin play without pairing %s",
                     enabled ? "enabled" : "disabled");
+        return le_adapter_respond_ok(response, response_size, id, "{}");
+    }
+    if (!strcmp(command, "set_sendspin_server")) {
+        char url[SENDSPIN_SERVER_MAX];
+        if (json_string(args, "url", url, sizeof(url)) < 0)
+            return le_adapter_respond_err(response, response_size, id,
+                                          "url must be a string");
+        if (sendspin_set_server(ctx, url) < 0)
+            return le_adapter_respond_err(response, response_size, id,
+                                          "Sendspin server address could not be stored");
+        ctx->sendspin_backoff_ms = SENDSPIN_BACKOFF_MIN_MS;
+        ctx->sendspin_next_start_ms = 0;
+        sendspin_poll(ctx);
+        le_log_info("airplayd: Sendspin server address %s", url[0] ? url : "cleared");
         return le_adapter_respond_ok(response, response_size, id, "{}");
     }
     if (!strcmp(command, "reset_sendspin_pairing")) {
