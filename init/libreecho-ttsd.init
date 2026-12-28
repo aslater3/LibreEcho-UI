@@ -160,10 +160,9 @@ start_service() {
     export LE_TTS_THREADS
     export LE_TTS_STREAMING=${LE_TTS_STREAMING:-1}
     export LE_TTS_IN_PROCESS=${LE_TTS_IN_PROCESS:-1}
-    # Only native in-process streaming can use lookahead. Keep sentence gain
-    # separate: the native engine treats an unset normalisation flag as on.
+    # Phrase gain runs only in the native lookahead path, not on mixed audio.
     export LE_TTS_LOOKAHEAD=${LE_TTS_LOOKAHEAD:-1}
-    export LE_TTS_NORMALIZE=${LE_TTS_NORMALIZE:-0}
+    export LE_TTS_NORMALIZE=${LE_TTS_NORMALIZE:-$LE_TTS_LOOKAHEAD}
     export LE_TTS_CPU_BOOST=${LE_TTS_CPU_BOOST:-1}
     mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOGFILE")" "$(dirname "$SOCKET")"
     if command -v start-stop-daemon >/dev/null 2>&1; then
