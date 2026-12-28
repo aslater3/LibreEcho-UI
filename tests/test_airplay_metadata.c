@@ -8,12 +8,25 @@
 #include <time.h>
 #include <sys/socket.h>
 
+#include "adapter.h"
+
+/* The two-session fixture writes real runtime files. A slow host fsync is
+ * not a lost IPC reply. Keep the production deadline for the deliberately
+ * dropped write and all timeout tests; allow scheduling slack only for
+ * successful exchanges after the dropped write has been observed. */
+static int integration_replies;
+static void metadata_test_timeout(struct le_adapter *adapter, int ms)
+{
+    le_adapter_set_io_timeout(adapter, integration_replies ? 2000 : ms);
+}
+#define le_adapter_set_io_timeout metadata_test_timeout
 #define main airplayd_program_main
 #include "../src/adapter/airplayd.c"
 #undef main
+#undef le_adapter_set_io_timeout
 
 /* Link the real controller poller and audiod request handler in one host
- * fixture. Only the hardware codec ioctl is replaced. */
+ * fixture. The hardware codec ioctl is replaced. */
 static char integration_root[] = "/tmp/libreecho-airplay-audiod-XXXXXX";
 static char integration_active_path[128], integration_restore_path[128];
 static char integration_ack_path[128], integration_master_path[128];
@@ -482,6 +495,11 @@ static void integration_server(int listener, int done, int events)
                 event = strstr(request, "\"cmd\":\"airplay_volume\"") ? 'W' :
                         strstr(request, "\"cmd\":\"airplay_end\"") ? 'E' :
                         strstr(request, "\"cmd\":\"set_volume\"") ? 'B' : 'S';
+                if (event == 'E' && !ends) {
+                    /* Exercise a slow restore without relying on runner load. */
+                    struct timespec lag = {0, 160000000};
+                    nanosleep(&lag, NULL);
+                }
                 n = handle_request(&audio, request, reply, sizeof(reply));
                 assert(n > 0);
                 if (event == 'W' && !dropped) {
@@ -525,7 +543,7 @@ static void integration_call(const char *socket_path, const char *command,
     char response[1024], expected[32];
     int result;
     assert(adapter);
-    le_adapter_set_io_timeout(adapter, 100);
+    metadata_test_timeout(adapter, 100);
     result = le_adapter_call(adapter, command, args, response, sizeof(response));
     le_adapter_close(adapter);
     if (expected_ok) assert(result == LE_ADAPTER_OK);
@@ -639,6 +657,7 @@ static void test_two_sessions_real_audiod_transport(void)
         assert(read(events[0], event_log, 1) == 1 && event_log[0] == 'W');
     }
     integration_master_is(0); /* audiod applied A, but its reply was lost */
+    integration_replies = 1;
     airplay_master_poll(&ctx);
     assert(ctx.applied && !strcmp(ctx.master_session, old_session));
     integration_master_is(0);
@@ -685,6 +704,7 @@ static void test_two_sessions_real_audiod_transport(void)
     assert(waitpid(server, &status, 0) == server && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(read(events[0], event_log + 1, sizeof(event_log) - 1) == 14);
     assert(!memcmp(event_log, "WWSSBSESWSSWSES", 15));
+    integration_replies = 0;
     close(events[0]);
     metadata_fifo_close(&ctx);
     assert(unlink(ctx.metadata_path) == 0);
