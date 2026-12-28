@@ -311,7 +311,8 @@ start_service
         (model / 'espeak-ng-data').mkdir(parents=True)
         for name in ('model.onnx', 'tokens.txt'):
             (model / name).touch()
-        for mode, flags, expected in [('local', {}, '1:0'),
+        for mode, flags, expected in [('local', {}, '1:1'),
+                                      ('local', {'LE_TTS_NORMALIZE': '0'}, '1:0'),
                                       ('local', {'LE_TTS_LOOKAHEAD': '0'}, '0:0'),
                                       ('local', {'LE_TTS_NORMALIZE': '1'}, '1:1'),
                                       ('custom', {'LE_TTS_LOOKAHEAD': '1'}, '0:0')]:
