@@ -134,8 +134,9 @@ takes precedence. A span beyond the existing segment limit fails explicitly.
 Service startup enables native `LE_TTS_LOOKAHEAD=1` by default: one in-process
 synthesis engine prepares speech while a bounded PCM writer plays it. Set
 `LE_TTS_LOOKAHEAD=0` for serial playback. Wyoming, forked and non-streaming
-paths do not use lookahead. Gain normalisation is a separate service opt-in
-(`LE_TTS_NORMALIZE=1`). Direct daemon launches still need explicit lookahead.
+paths do not use lookahead. Native lookahead normalises each phrase by default.
+Set `LE_TTS_NORMALIZE=0` to disable phrase gain without disabling lookahead.
+This does not change media levelling. Direct daemon launches still need explicit lookahead.
 To measure
 rather than trim generated quiet, set `LE_TTS_QUIET_STATS=1` on that daemon.
 The log contains edge durations at a 5 ms resolution, not transcripts or audio.
