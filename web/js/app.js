@@ -1,7 +1,7 @@
 'use strict';
 const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
 const state={page:'Overview',csrf:'',token:sessionStorage.getItem('libreecho-token')||'',username:sessionStorage.getItem('libreecho-username')||'',authMode:'development-disabled',timer:null,data:{},busy:false,features:{simulation:false},renderGeneration:0,timerViewReady:false};
-const items=[['Overview','home'],['Device','device'],['Users','shield'],['Audio','audio'],['Timers','info'],['Nursery','mic'],['Wake Word','mic'],['Simulation','mic'],['LED & Buttons','sun'],['Network','wifi'],['Bluetooth','bluetooth'],['Privacy','shield'],['Integrations','puzzle'],['System','gear'],['Logs','log'],['About','info']];
+const items=[['Overview','home'],['Device','device'],['Users','user'],['Audio','audio'],['Timers','clock'],['Nursery','baby'],['Wake Word','mic'],['Simulation','sliders'],['LED & Buttons','sun'],['Network','wifi'],['Bluetooth','bluetooth'],['Privacy','shield'],['Integrations','puzzle'],['System','gear'],['Logs','log'],['About','info']];
 const descriptions={Timers:'View and manage timers and alarms',Overview:'Your LibreEcho at a glance',Device:'Identity, hardware and power controls',Users:'Manage local accounts and access',Audio:'Playback, microphone and volume controls',Nursery:'Listen in on the room and play settling sounds','Wake Word':'Configure local wake-word detection',Simulation:'Speak test phrases into the microphone path','LED & Buttons':'Customise light-ring behaviour and controls',Network:'Wi-Fi, addressing and connectivity',Bluetooth:'Scan, pair and manage nearby devices',Privacy:'Local processing and data retention controls',Integrations:'Connect services and home automation',System:'Updates, backup and advanced settings',Logs:'Diagnostics and troubleshooting',About:'Project, licences and version information'};
 /* A product image may add pages of its own: web/js/target.js, which a target
    overlays, sets LIBREECHO_TARGET_PAGES to [{name, icon, after, description,
@@ -187,7 +187,16 @@ function networkLabel(n){return n.ssid?`${n.state} · ${n.ssid}`:n.state}
  * a reload.
  */
 function navItems(){return items.filter(([name])=>name!=='Simulation'||state.features.simulation)}
-function renderNav(){nav.innerHTML='';navItems().forEach(([name,icon])=>{const b=document.createElement('button');b.className='nav-item'+(name===state.page?' active':'');b.dataset.page=name;b.innerHTML=`<svg><use href="#${icon}"></use></svg><span>${tr('nav.'+name,name)}</span>`;b.onclick=()=>showPage(name);nav.appendChild(b)})}
+function renderNav(){nav.innerHTML='';navItems().forEach(([name,icon])=>{const b=document.createElement('button');b.className='nav-item'+(name===state.page?' active':'');b.dataset.page=name;b.innerHTML=`<svg><use href="#${icon}"></use></svg><span>${tr('nav.'+name,name)}</span>`;b.onclick=()=>showPage(name);nav.appendChild(b)});applySidebar()}
+/* Collapsed sidebar: icons only, on screens wide enough for a fixed sidebar. The labels stay in the
+   DOM for screen readers; titles show them on hover. The choice belongs to this browser. */
+function sidebarCollapsed(){return localStorage.getItem('libreecho-sidebar')==='collapsed'}
+let sidebarShown=false;/* the collapsed state last applied; index.html starts expanded */
+function applySidebar(){const collapsed=sidebarCollapsed(),button=$('#sidebar-toggle'),key=collapsed?'sidebar.expand':'sidebar.collapse',label=tr(key,collapsed?'Expand sidebar':'Collapse sidebar');
+ if(collapsed!==sidebarShown){sidebarShown=collapsed;const root=document.documentElement;if(collapsed)root.setAttribute('data-sidebar','collapsed');else root.removeAttribute('data-sidebar');button.setAttribute('data-i18n-aria',key);button.setAttribute('aria-label',label)}
+ if(button)button.title=label;
+ $$('.nav-item').forEach(x=>{x.title=collapsed?tr('nav.'+x.dataset.page,x.dataset.page):''});
+ const link=$('.github-card');if(link)link.title=collapsed?tr('sidebar.github','View on GitHub'):''}
 function applyFeatures(f){state.features={simulation:!!(f&&f.simulation),https:!!(f&&f.https),https_active:!!(f&&f.https_active),https_port:f&&f.https_port,https_expires:f&&f.https_expires,https_fingerprint:f&&f.https_fingerprint};renderNav();if(!navItems().some(([n])=>n===state.page))showPage('Overview');return state.features}
 function pageSlug(name){return name.toLowerCase().replace(/ & /g,'-').replace(/ /g,'-')}
 /* Renamed pages keep their old address working: 0.14.1 folded Baby Monitor and the Audio page's nursery sounds into Nursery (issue LibreEcho-Platform#253). */
@@ -2325,7 +2334,7 @@ function showPage(name,updateRoute=true){let corrected=false;if(!descriptions[na
     reload or a back button does not land on it again. */
  if(location.pathname!==path){if(corrected)history.replaceState(null,'',path);else if(updateRoute)history.pushState(null,'',path)}$$('.nav-item').forEach(x=>x.classList.toggle('active',x.dataset.page===name));$('#page-title').textContent=tr('nav.'+name,name);$('#page-subtitle').textContent=tr('desc.'+name,descriptions[name]);setDocumentTitle();document.body.classList.remove('nav-open');return render()}
 renderNav();
-$('#reboot').onclick=()=>power('reboot','Reboot');$('#theme').onclick=()=>{const light=document.body.classList.toggle('light');localStorage.setItem('libreecho-theme',light?'light':'dark');$('#theme').textContent=light?'☾':'☼';/* Remember the choice on the device too (#188), so it follows the owner across browsers and address changes. Best effort: signed out or offline keeps the browser choice. */if(state.csrf)api('/ui/preferences',{method:'PUT',body:JSON.stringify({color_mode:light?'light':'dark'})}).catch(()=>{})};$('#menu').onclick=()=>document.body.classList.toggle('nav-open');
+$('#reboot').onclick=()=>power('reboot','Reboot');$('#theme').onclick=()=>{const light=document.body.classList.toggle('light');localStorage.setItem('libreecho-theme',light?'light':'dark');$('#theme').textContent=light?'☾':'☼';/* Remember the choice on the device too (#188), so it follows the owner across browsers and address changes. Best effort: signed out or offline keeps the browser choice. */if(state.csrf)api('/ui/preferences',{method:'PUT',body:JSON.stringify({color_mode:light?'light':'dark'})}).catch(()=>{})};$('#menu').onclick=()=>document.body.classList.toggle('nav-open');if($('#sidebar-toggle'))$('#sidebar-toggle').onclick=()=>{localStorage.setItem('libreecho-sidebar',sidebarCollapsed()?'expanded':'collapsed');applySidebar()};
 $('#update-available').onclick=()=>showPage('System');
 window.addEventListener('popstate',()=>showPage(pageFromLocation(),false));
 if(localStorage.getItem('libreecho-theme')==='light'){document.body.classList.add('light');$('#theme').textContent='☾'}

@@ -7,6 +7,8 @@ window.LeI18n.register('en', 'English', {
  'status.loading': 'Loading device state…',
  'status.update_available': 'Update available',
  'sidebar.github': 'View on GitHub',
+ 'sidebar.collapse': 'Collapse sidebar',
+ 'sidebar.expand': 'Expand sidebar',
  'header.reboot': 'Reboot',
  'header.theme_aria': 'Toggle colour theme',
  'header.menu_aria': 'Toggle navigation',

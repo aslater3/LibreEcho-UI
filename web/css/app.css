@@ -234,3 +234,24 @@ body.light{--bg:#edf3f6;--bg2:#f7fafc;--panel:#fff;--panel2:#f4f8fa;--line:#c8d5
 .news-item a{color:var(--text);font-weight:700}
 /* Owner equaliser card (Audio page). */
 .eq-bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 18px;margin:6px 0}.eq-band>span{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px}.eq-band output{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--text)}.eq-band input{padding:0;accent-color:#50d477}
+/* Collapsible sidebar: the button sits on the sidebar edge. Phones keep the slide-in menu and never collapse it. */
+.sidebar-toggle{position:absolute;top:52px;right:-14px;width:27px;height:27px;padding:0;display:grid;place-items:center;border:1px solid #2f4a5e;border-radius:50%;background:#0d1d2a;cursor:pointer}
+.sidebar-toggle svg{width:16px;height:16px;fill:none;stroke:#c4cfdb;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.sidebar-toggle:hover{border-color:#4bd471}
+.light .sidebar-toggle{background:#fff;border-color:#b9cbd4}.light .sidebar-toggle svg{stroke:#344b58}
+@media(max-width:760px){.sidebar-toggle{display:none}}
+@media(min-width:761px){
+html[data-sidebar="collapsed"] .app-shell{grid-template-columns:80px minmax(0,1fr)}
+html[data-sidebar="collapsed"] .sidebar{width:80px}
+html[data-sidebar="collapsed"] .sidebar-toggle svg{transform:rotate(180deg)}
+html[data-sidebar="collapsed"] .brand{padding:8px 0 28px;height:91px;box-sizing:border-box}
+html[data-sidebar="collapsed"] .brand>div{display:none}
+html[data-sidebar="collapsed"] .brand .brand-mark{width:49px;height:49px}
+/* A fixed item width keeps the icons in line whether or not the browser reserves room for a scrollbar. */
+html[data-sidebar="collapsed"] #nav{padding-right:0;justify-content:start}
+html[data-sidebar="collapsed"] .nav-item{position:relative;width:49px;padding:13px 0;justify-content:center}
+html[data-sidebar="collapsed"] .nav-item>span,html[data-sidebar="collapsed"] .github-card>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+html[data-sidebar="collapsed"] .side-bottom .sidebar-device{display:none}
+html[data-sidebar="collapsed"] .github-card{position:relative;padding:11px 0;justify-content:center}
+}
+body:not(.light) #nav{scrollbar-color:#3d5568 transparent}

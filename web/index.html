@@ -12,9 +12,9 @@
 <meta name="apple-mobile-web-app-title" content="LibreEcho" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/css/app.css?rev=42" />
-<link rel="stylesheet" href="/css/theme-setup.css?rev=2" />
-<script src="/js/theme.js?rev=1"></script>
+<link rel="stylesheet" href="/css/app.css?rev=43" />
+<link rel="stylesheet" href="/css/theme-setup.css?rev=3" />
+<script src="/js/theme.js?rev=2"></script>
 </head>
 <body>
 <svg class="sprite" aria-hidden="true">
@@ -30,10 +30,14 @@
   <symbol id="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6 1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z"/></symbol>
   <symbol id="log" viewBox="0 0 24 24"><path d="M6 2.5h8l4 4V21.5H6zM14 2.5v5h5M9 12h6M9 16h6"/></symbol>
   <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/></symbol>
+  <symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
+  <symbol id="baby" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8.5"/><path d="M12 4.5c0-1.8 2.8-1.8 2.3.2M9 12h.01M15 12h.01M9.5 16a3.6 3.6 0 0 0 5 0"/></symbol>
+  <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h10M17 7h4M3 17h4M11 17h10"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
 </svg>
 <div class="app-shell">
   <aside class="sidebar">
     <div class="brand"><img class="brand-mark" src="/assets/mark.svg" alt=""><div><strong><em>Libre</em>Echo</strong><small data-i18n="brand.tagline">Open. Private. Yours.</small></div></div>
+    <button class="sidebar-toggle" id="sidebar-toggle" type="button" data-i18n-aria="sidebar.collapse" aria-label="Collapse sidebar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg></button>
     <nav id="nav"></nav>
     <div class="side-bottom">
       <div class="status-card"><p class="sidebar-device" id="sidebar-device" hidden></p><div class="online" id="device-online"><span></span><span data-i18n="status.connecting">Connecting…</span></div><p id="sidebar-uptime"><span data-i18n="status.uptime">Uptime</span>: —</p><div class="version-line"><p id="sidebar-version">LibreEcho OS</p><button id="update-available" class="update-available" type="button" hidden data-i18n="status.update_available">Update available</button></div></div>
@@ -48,14 +52,14 @@
 <div id="bt-pairing-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <div class="toast" id="toast">Saved</div>
 <script src="/js/i18n.js?rev=1"></script>
-<script src="/js/i18n-en.js?rev=6"></script>
-<script src="/js/i18n-de.js?rev=7"></script>
+<script src="/js/i18n-en.js?rev=7"></script>
+<script src="/js/i18n-de.js?rev=8"></script>
 <script src="/js/bluetooth.js?rev=38"></script>
 <script src="/js/timezones.js?rev=1"></script>
 <script src="/js/timezone-ui.js?rev=2"></script>
 <script src="/js/supported-devices.js?rev=1"></script>
 <script src="/js/target.js?rev=1"></script>
-<script src="/js/app.js?rev=56"></script>
+<script src="/js/app.js?rev=57"></script>
 <script src="/js/integrations-ui.js?rev=39"></script>
 <script src="/js/privacy-ui.js?rev=42"></script>
 </body>
