@@ -34,7 +34,7 @@ assert(scripts.includes('/js/integrations-ui.js'));
 globalThis.LE_GPT_LIVE_UI=true;
 for(const src of scripts)vm.runInThisContext(fs.readFileSync('web'+src,'utf8'),{filename:src});
 strictDOM=true;
-const state=vm.runInThisContext('state'),page=vm.runInThisContext('integrationsPage');
+const state=vm.runInThisContext('state'),page=vm.runInThisContext('assistantPage');
 let timers=[],requests=[],assistant,live;
 globalThis.setTimeout=(fn,ms)=>{const t={fn,ms};timers.push(t);return t;};
 globalThis.clearTimeout=t=>{timers=timers.filter(x=>x!==t);};
@@ -71,7 +71,7 @@ globalThis.api=async(path,options={})=>{
   throw Error('Unexpected API path '+path);
 };
 async function setup(a=fixture(),l={enabled:false}) {
-  assistant=a;live=l;requests=[];timers=[];state.page='Integrations';state.busy=false;
+  assistant=a;live=l;requests=[];timers=[];state.page='Assistant';state.busy=false;
   await page();
 }
 function panel(id) {

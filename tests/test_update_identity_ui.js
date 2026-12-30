@@ -91,7 +91,7 @@ function assert(condition, message) { if (!condition) throw new Error(message); 
 
 function updatePanel(html) {
     const start = html.indexOf('System update');
-    const end = html.indexOf('Configuration and diagnostics');
+    const end = html.indexOf('Configuration backup');
     if (start < 0 || end < start) throw new Error('the System update panel was not rendered');
     return html.slice(start, end);
 }

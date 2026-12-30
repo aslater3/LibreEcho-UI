@@ -35,7 +35,8 @@ globalThis.setTimeout=()=>0;globalThis.clearTimeout=()=>{};
 const scripts=[...fs.readFileSync('web/index.html','utf8').matchAll(/<script\s+src="(\/js\/[^"?]+)(?:\?[^" ]+)?"/g)].map(x=>x[1]);
 assert(scripts.includes('/js/app.js')&&scripts.includes('/js/integrations-ui.js'));
 for(const src of scripts)vm.runInThisContext(fs.readFileSync('web'+src,'utf8'),{filename:src});
-const render=vm.runInThisContext('integrationsPage');
+/* The voice section is on the Assistant page, the Home Assistant switch and setup on Integrations. */
+const renderAssistant=vm.runInThisContext('assistantPage'),renderIntegrations=vm.runInThisContext('integrationsPage');
 const healthy={provider:'openai-compatible',provider_name:'Local LLM',base_url:'http://fixture/v1',
   enabled:true,model:'local-model',prompt:'Be brief.',home_location:'Fixture',
   latitude:'51',longitude:'0',weather_provider:'open-meteo'};
@@ -75,8 +76,11 @@ async function page(homeAssistant,assistant,pipeline){
     if(path==='/live')return {enabled:false,mode:'inactive',transport:'realtime',last_event:'idle',session:{state:'idle',last_end:'none',sessions_completed:0,delegations:0},transport_metrics:{transport:'websocket',session_ready:false}};
     throw new Error('unexpected API path '+path);
   };
-  await render();assert.equal(writes,0,'rendering must not mutate voice state');
-  return content.innerHTML;
+  await renderAssistant();const voice=content.innerHTML;
+  assert(!voice.includes('id="int-'),'integration switches belong on the Integrations page');
+  await renderIntegrations();assert.equal(writes,0,'rendering must not mutate voice state');
+  assert(!content.innerHTML.includes('voice-assistants'),'voice providers belong on the Assistant page');
+  return voice+content.innerHTML;
 }
 async function checkHaStatus(enabled,pipeline,status,okay=false) {
   const html=await page(enabled,healthy,pipeline);
@@ -174,30 +178,30 @@ async function checkHaStatus(enabled,pipeline,status,okay=false) {
     const awaiting=await page(true,healthy,voicePipeline(true,{
       home_assistant:{protocol:'esphome',port:6053,ready:true,connected:false}
     }));
-    const voice=voiceSection(awaiting);
+    const voice=haIntegration(awaiting);
     assert(voice.includes('Set up in Home Assistant'),'setup call-to-action missing');
     assert(voice.includes('href="http://homeassistant.local:8123/config/integrations/dashboard/add?domain=esphome"'),'default HA link missing');
     assert(voice.includes('target="_blank" rel="noopener noreferrer"'),'HA link must open safely in a new tab');
     assert(voice.includes('id="ha-url"')&&voice.includes('value="http://homeassistant.local:8123"'),'HA address must be editable with the default');
     assert(voice.includes('data-copy-value="'+key+'"'),'encryption key must be copyable');
     assert(!voice.replace('data-copy-value="'+key+'"','').includes(key),'key must be masked until revealed');
-    assert(/<details[^>]*voice-assistants|<details class="panel setting-panel integration-section assistant-mode" open>/.test(voice)||voice.includes('assistant-mode" open'),'setup must be expanded while awaiting HA');
+    assert(/^<details[^>]* open>/.test(voice),'setup must be expanded while awaiting HA');
     globalThis.homeAssistantDoc={url:'https://ha.example:8443/',encryption_key:key};
     const custom=await page(true,healthy,voicePipeline(true,{
       home_assistant:{protocol:'esphome',port:6053,ready:true,connected:true}
     }));
-    assert(voiceSection(custom).includes('href="https://ha.example:8443/config/integrations/dashboard/add?domain=esphome"'),'saved HA address must drive the link');
+    assert(haIntegration(custom).includes('href="https://ha.example:8443/config/integrations/dashboard/add?domain=esphome"'),'saved HA address must drive the link');
     globalThis.homeAssistantDoc={url:'javascript:alert(1)',encryption_key:'"><img src=x>'};
     const hostile=await page(true,healthy,voicePipeline(true,{
       home_assistant:{protocol:'esphome',port:6053,ready:true,connected:false}
     }));
-    assert(!voiceSection(hostile).includes('href="javascript:'),'non-http address must never become a link');
-    assert(!voiceSection(hostile).includes('<img src=x>'),'key must be escaped');
+    assert(!haIntegration(hostile).includes('href="javascript:'),'non-http address must never become a link');
+    assert(!haIntegration(hostile).includes('<img src=x>'),'key must be escaped');
     globalThis.homeAssistantDoc={url:'http://homeassistant.local:8123',encryption_key:''};
     const pending=await page(true,healthy,voicePipeline(true,{
       home_assistant:{protocol:'esphome',port:6053,ready:false,connected:false}
     }));
-    assert(voiceSection(pending).includes('encryption key is generated'),'missing key must explain itself');
+    assert(haIntegration(pending).includes('encryption key is generated'),'missing key must explain itself');
     globalThis.homeAssistantDoc=undefined;
     console.log('HA setup panel: ok');
   }

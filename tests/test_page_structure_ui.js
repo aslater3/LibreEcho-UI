@@ -25,7 +25,7 @@ function load(targetPages) {
         document: { title: '', body: element(), activeElement: null, addEventListener() {},
             querySelector(s) { if (!elements.has(s)) elements.set(s, element()); return elements.get(s); },
             querySelectorAll() { return []; }, createElement: element },
-        window: { addEventListener() {} },
+        window: { addEventListener() {}, LETimezone: { nameFor: () => 'UTC', label: x => x, browserName: () => 'UTC', posixFor: () => 'UTC0', options: () => '' } },
         location: { pathname: '/', hostname: 'echo', hash: '', host: 'echo', replace() {} },
         history: { pushState() {}, replaceState() {} },
         localStorage: storage(), sessionStorage: storage(),
@@ -40,7 +40,18 @@ function load(targetPages) {
         run('renderNav()');
         return nav.children.map(c => c.className === 'nav-heading' ? '# ' + c.textContent : c.dataset.page);
     };
-    return { run, menu };
+    const useApi = requests => {
+        ctx.fixtureApi = async (path, options = {}) => {
+            if (options.method) requests.push({ path, method: options.method, body: options.body });
+            const data = { '/logs': { entries: [], capacity: 128 }, '/ui/preferences': { ui_theme: 'classic' },
+                '/system/timezone': { timezone: 'UTC0', name: 'UTC', source: 'manual' },
+                '/system/update': { current_slot: 'a', inactive_slot: 'b' }, '/local-services': { available: true, path_safe: true },
+                '/led': { colour: { r: 0, g: 0, b: 0 }, profiles: {} }, '/light': { available: false } };
+            return data[path] || {};
+        };
+        run('api=fixtureApi');
+    };
+    return { run, menu, useApi };
 }
 
 const shared = load([]);
@@ -58,6 +69,18 @@ for (const lang of ['en', 'de']) {
     for (const id of Object.keys(groups)) assert(catalog.includes(`'nav.group.${id}'`), `${lang} names group ${id}`);
 }
 
+/* Pages that were split keep their old address. */
+for (const [slug, page] of [['device', 'General'], ['system', 'Updates & Backup'], ['logs', 'Diagnostics'], ['updates-backup', 'Updates & Backup']]) {
+    shared.run(`location.pathname='/${slug}'`);
+    assert.strictEqual(shared.run('pageFromLocation()'), page, `/${slug} opens ${page}`);
+}
+for (const page of shared.menu().filter(x => !x.startsWith('# '))) {
+    for (const lang of ['en', 'de']) {
+        const catalog = fs.readFileSync(`web/js/i18n-${lang}.js`, 'utf8');
+        for (const key of ['nav.', 'desc.']) assert(catalog.includes(`'${key}${page}'`), `${lang} has ${key}${page}`);
+    }
+}
+
 const render = async () => {};
 const target = load([{ name: 'Hub', after: 'Bluetooth', render }, { name: 'Extra', after: 'Missing', render }]).menu();
 assert.strictEqual(target[target.indexOf('Bluetooth') + 1], 'Hub');
@@ -71,9 +94,41 @@ assert.strictEqual(target.filter(x => x.startsWith('# ')).length, Object.keys(gr
     await app.run('overview()');
     const html = app.run('content.innerHTML');
     const cards = [...html.matchAll(/class="panel shortcut" data-page="([^"]+)"/g)].map(m => m[1]);
-    assert.deepStrictEqual(cards, ['Timers', 'Nursery', 'Audio', 'Integrations', 'LED & Buttons', 'Network']);
+    assert.deepStrictEqual(cards, ['Timers', 'Nursery', 'Audio', 'Assistant', 'LED & Buttons', 'Network']);
     const pages = JSON.parse(app.run('JSON.stringify(navItems().map(([n])=>n))'));
     assert(cards.every(c => pages.includes(c)), 'every shortcut leads to a page in the menu');
+    /* Each moved panel is on exactly one page, and each feature is saved without touching the others. */
+    const requests = [];
+    app.run('render=async()=>{}');
+    app.useApi(requests);
+    const rendered = {};
+    for (const [page, call] of [['General', 'devicePage()'], ['Updates & Backup', 'systemPage()'], ['Diagnostics', 'logsPage()'], ['Network', 'networkPage()'], ['LED & Buttons', 'ledPage()']]) {
+        app.run(`state.page=${JSON.stringify(page)}`);
+        await app.run(call);
+        rendered[page] = app.run('content.innerHTML');
+    }
+    const home = { 'save-appearance': 'General', 'save-timezone': 'General', 'power-reboot': 'General',
+        'power-reset': 'Updates & Backup', 'power-bootloader': 'Updates & Backup', 'restore': 'Updates & Backup',
+        'export-diag': 'Diagnostics', 'save-features': 'Diagnostics', 'save-local-services': 'Diagnostics',
+        'save-https': 'Network' };
+    for (const [id, page] of Object.entries(home)) {
+        assert.deepStrictEqual(Object.keys(rendered).filter(p => rendered[p].includes(`id="${id}"`)), [page], `${id} is on ${page} only`);
+    }
+    for (const [text, page] of [['Ambient light sensor', 'LED & Buttons'], ['Software and platform', 'Diagnostics'], ['hardware-card', 'Diagnostics']]) {
+        assert.deepStrictEqual(Object.keys(rendered).filter(p => rendered[p].includes(text)), [page], `${text} is on ${page} only`);
+    }
+    app.run("$('#feature-https').checked=true;$('#feature-simulation').checked=true");
+    requests.length = 0;
+    await app.run("$('#save-https').onclick()");
+    await app.run("$('#save-features').onclick()");
+    assert.deepStrictEqual(requests.filter(x => x.method === 'PUT').map(x => x.body), ['{"https":true}', '{"simulation":true}']);
+    app.run("state.page='Updates & Backup'");
+    app.run("api=async()=>{throw new Error('Update service is unavailable')}");
+    await app.run('systemPage()');
+    const degraded = app.run('content.innerHTML');
+    for (const text of ['Update service is unavailable', 'id="power-reset"', 'id="power-bootloader"', 'id="restore"']) {
+        assert(degraded.includes(text), `a failed update request keeps ${text}`);
+    }
     console.log('page structure: menu groups and Overview shortcuts: ok');
     process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });

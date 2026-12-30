@@ -61,6 +61,8 @@ function check(name, condition, detail) {
     else { failures++; console.log(`  FAIL ${name}${detail === undefined ? '' : ` — ${detail}`}`); }
 }
 async function main() {
+    /* The rejected startup request writes its error view first. */
+    await new Promise(resolve => setTimeout(resolve, 0));
     const calls = [];
     globalThis.api = async (path) => {
         calls.push(path);
@@ -68,13 +70,13 @@ async function main() {
         if (path === '/diagnostics') return { checks: [] };
         throw new Error(`unexpected API path ${path}`);
     };
-    state.page = 'Logs';
+    state.page = 'Diagnostics';
     state.token = 'test-token';
     state.data = { status: { simulated: false } };
     await globalThis.logsPage();
     const button = elements.get('kernel-log-download');
-    check('Logs page renders the download control', content.innerHTML.includes('kernel-log-download'));
-    check('Logs page loads its existing API panels', calls.includes('/logs') && calls.includes('/diagnostics'), calls.join(','));
+    check('Diagnostics page renders the download control', content.innerHTML.includes('kernel-log-download'));
+    check('Diagnostics page loads its existing API panels', calls.includes('/logs') && calls.includes('/diagnostics'), calls.join(','));
     check('download handler is bound', typeof button.onclick === 'function');
 
     let requested;

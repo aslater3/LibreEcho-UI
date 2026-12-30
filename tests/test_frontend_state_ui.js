@@ -34,9 +34,9 @@ async function navigationRace(reject){
   if(path==='/light')return null;
   throw new Error('unexpected '+path);
  };
- c.state.page='Device';const old=c.render();
- c.state.page='Logs';await c.render();
- assert(node('#content').innerHTML.includes('Service logs'),'Logs should render first');
+ c.state.page='General';const old=c.render();
+ c.state.page='Diagnostics';await c.render();
+ assert(node('#content').innerHTML.includes('Service logs'),'Diagnostics should render first');
  const logs=node('#content').innerHTML;
  if(reject)rejectDevice(new Error('late Device error'));else resolveDevice({});
  await old;
