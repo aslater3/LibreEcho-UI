@@ -34,7 +34,13 @@
 #define LE_ADAPTER_WAKEWORD_SOCK "/run/libreecho/wakeword.sock"
 #define LE_ADAPTER_BLUETOOTH_SOCK "/run/libreecho/bluetooth.sock"
 #define LE_ADAPTER_TIMER_SOCK     "/run/libreecho/timer.sock"
+#ifndef LE_ADAPTER_AIRPLAY_SOCK
 #define LE_ADAPTER_AIRPLAY_SOCK   "/run/libreecho/airplay.sock"
+#endif
+/* The Sendspin player's own control socket: status, pairing token, soft sync method. */
+#ifndef LE_SENDSPIN_SOCK
+#define LE_SENDSPIN_SOCK          "/run/libreecho/sendspin.sock"
+#endif
 #define LE_ADAPTER_SPOTIFY_SOCK   "/run/libreecho/spotify.sock"
 #define LE_ADAPTER_MIC_SOCK       "/run/libreecho/mic.sock"
 #define LE_ADAPTER_TTS_SOCK       "/run/libreecho/tts.sock"

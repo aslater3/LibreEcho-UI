@@ -26,7 +26,8 @@ int main() {
     auto& player=client.add_player(player_cfg);
     SdkPlayerListener listener(session,&player);
     std::vector<int16_t> pcm(512*2,123);
-    auto offer=[&]() { return listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),pcm.size()*2,20); };
+    auto offer=[&]() { return listener.on_audio_output(
+        {reinterpret_cast<const uint8_t*>(pcm.data()),pcm.size()*2},SdkPlayerListener::kEngineFormat,20); };
     listener.on_stream_start(); CHECK(offer()==pcm.size()*2,"acked whole frames");
     const auto gen=session.generation();
     // Dispatch through the real patched SDK base, not an adapter-only method.
@@ -44,8 +45,10 @@ int main() {
     CHECK(session.streaming() && session.generation()>before,"seek rearms without stream/start");
     CHECK(callback.on_stream_boundary(1)==0,"duplicate token does not reset again");
     CHECK(offer()==pcm.size()*2,"postseek accepts");
-    callback.on_stream_clear();
-    CHECK(queued(server)==512,"late informational clear cannot drop postseek bytes");
+    CHECK(queued(server)==512,"postseek bytes stay queued");
+    CHECK(listener.on_audio_output({reinterpret_cast<const uint8_t*>(pcm.data()),pcm.size()*2},
+        {.sample_rate=44100,.channels=2,.bits_per_sample=16},20)==0 && queued(server)==512,
+        "audio in another format is refused, not played at the wrong speed");
     callback.on_stream_end(::sendspin::SendspinStreamEndReason::DISCONNECTED);
     CHECK(queued(server)==0 && offer()==0,"disconnect drops queued tail and disarms");
     listener.on_stream_start(); CHECK(offer()==pcm.size()*2,"restart accepts before delayed FINISH");

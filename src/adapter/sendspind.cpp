@@ -23,6 +23,7 @@
 // material as an argument.
 
 #include "sendspin/engine_sink_session.h"
+#include "soft_sync.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -35,6 +36,7 @@
 
 #ifdef SENDPIN_COMPANION_SDK
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 #include <sendspin/client.h>
@@ -47,8 +49,13 @@
 #include "sendspin/control_server.h"
 #include "sendspin/discovery_lease.h"
 #include "sendspin/lead_policy.h"
+#include "sendspin/network_readiness.h"
 #include "sendspin/sdk_persistence.h"
 #include "sendspin/sdk_player_listener.h"
+
+extern "C" {
+#include "json.h"
+}
 #endif
 
 namespace {
@@ -63,6 +70,11 @@ constexpr uint32_t kMaxPort = 65535;
 
 #ifdef SENDPIN_COMPANION_SDK
 volatile sig_atomic_t g_stop = 0;
+
+// In the order of le_soft_sync_names.
+constexpr ::sendspin::SoftSyncMethod kSoftSyncMethods[] = {
+    ::sendspin::SoftSyncMethod::CONTINUOUS, ::sendspin::SoftSyncMethod::WHOLE_FRAME};
+static_assert(std::size(kSoftSyncMethods) == LE_SOFT_SYNC_COUNT);
 
 // Allowance for the engine to start its output from idle (open, prepare,
 // amp settle, first period), measured at ~1.42 s on the Echo Dot.
@@ -107,6 +119,8 @@ void usage(std::FILE* out) {
         "  --unpaired-access on|off play without pairing (--run): on accepts servers\n"
         "                            that have not paired, off (default) requires pairing;\n"
         "                            the choice is stored in --state-file when given\n"
+        "  --soft-sync METHOD        how small sync errors are closed (--run): continuous\n"
+        "                            or whole_frame; the SDK's default without it\n"
         "  --dev-allow-unpaired      DEVELOPMENT ONLY: accept unpaired (Sentinel)\n"
         "                            servers; anyone on the LAN can stream audio\n",
         LE_AUDIO_SINK_DEFAULT_SOCKET_PATH, kSessionMaxOpTimeoutMs,
@@ -133,6 +147,8 @@ struct Options {
     std::string control_socket = "/run/libreecho/sendspin.sock";
     // Owner choice from the Web UI: -1 leaves the stored setting alone, 0 or 1 is applied.
     int unpaired_access = -1;
+    // Position in le_soft_sync_names, -1 for the SDK's default.
+    int soft_sync = -1;
     // Development only. Never set by the shipped service definition.
     bool dev_allow_unpaired = false;
 };
@@ -218,6 +234,11 @@ int parse_args(int argc, char** argv, Options* opts) {
                 return 2;
             }
             opts->unpaired_access = std::strcmp(value, "on") == 0 ? 1 : 0;
+        } else if (std::strcmp(a, "--soft-sync") == 0) {
+            if (!need(&value) || (opts->soft_sync = le_soft_sync_index(value)) < 0) {
+                std::fprintf(stderr, "sendspind: --soft-sync must be continuous or whole_frame\n");
+                return 2;
+            }
         } else if (std::strcmp(a, "--dev-allow-unpaired") == 0) {
             opts->dev_allow_unpaired = true;
         } else {
@@ -236,6 +257,10 @@ int parse_args(int argc, char** argv, Options* opts) {
     }
     if (opts->unpaired_access >= 0 && opts->dev_allow_unpaired) {
         std::fprintf(stderr, "sendspind: --unpaired-access and --dev-allow-unpaired are mutually exclusive\n");
+        return 2;
+    }
+    if (opts->soft_sync >= 0 && !opts->run) {
+        std::fprintf(stderr, "sendspind: --soft-sync applies only to --run\n");
         return 2;
     }
     if (opts->dev_allow_unpaired && !opts->run) {
@@ -300,11 +325,24 @@ int run_check(const Options& opts) {
 }
 
 #ifdef SENDPIN_COMPANION_SDK
+// How often the interfaces are looked at. A network that comes up is seen this much
+// later at most, plus one pass of the main loop.
+constexpr int64_t kNetworkLookUs = 1000000;
+
 // The SDK starts its WebSocket listener only once a network provider reports
 // ready; without one, --run never listens. Ready means an up, non-loopback
-// IPv4/IPv6 interface. It is polled only until the listener has started.
+// IPv4/IPv6 interface. The SDK asks in every pass of the main loop, also when
+// the listener has long started, and wants a cheap answer.
 struct HostNetworkProvider : ::sendspin::SendspinNetworkProvider {
     bool is_network_ready() override {
+        return readiness_.at(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(),
+            interface_is_up);
+    }
+
+private:
+    static bool interface_is_up() {
         struct ifaddrs* list = nullptr;
         if (::getifaddrs(&list) != 0) return false;
         bool ready = false;
@@ -317,6 +355,8 @@ struct HostNetworkProvider : ::sendspin::SendspinNetworkProvider {
         ::freeifaddrs(list);
         return ready;
     }
+
+    libreecho::sendspin::NetworkReadiness readiness_{kNetworkLookUs};
 };
 
 int run_companion(const Options& opts) {
@@ -329,17 +369,20 @@ int run_companion(const Options& opts) {
 
     ::sendspin::SendspinClientConfig cfg;
     cfg.name = opts.name;
+    // The SDK drops a connection after 30 s without a message. Wait 60 s as LibreEcho
+    // 0.14 does: after 15 s without Wi-Fi the server's data took up to 27 s to come back.
+    cfg.liveness_timeout_ms = 60000;
     cfg.server_port = static_cast<uint16_t>(opts.port);
-    // The owner's setting, as applied at start. Absent means the SDK default (off).
-    const bool unpaired_on = opts.unpaired_access == 1 || opts.dev_allow_unpaired;
-    if (opts.unpaired_access >= 0 && opts.state_file.empty()) {
-        // No persistence provider: the seed applies on every start.
-        cfg.initial_unpaired_access_enabled = unpaired_on;
-    }
+    // Wi-Fi puts an error of its own on every measurement, often more than 0.1 ms,
+    // and two speakers agree only as well as their clocks average it out. So measure
+    // far more often than the SDK's 9 s. A server that takes longer than 31 ms to
+    // answer is measured less often, but still gets the SDK's full 1 s for each
+    // answer (SDK patch 0008).
+    cfg.time_burst_min_interval_ms = 500;
+    // The owner's setting, as applied at start. Never set means off.
+    bool unpaired_on = opts.unpaired_access == 1 || opts.dev_allow_unpaired;
     if (opts.dev_allow_unpaired) {
-        // No persistence provider is registered, so every start is a first
-        // boot and this seed takes effect; nothing outlives the process.
-        cfg.initial_unpaired_access_enabled = true;
+        // This override is not stored in --state-file; the owner's choice there stays.
         std::fprintf(stderr,
                      "sendspind: WARNING development mode: unpaired servers accepted; "
                      "any host on the network can stream audio to this device\n");
@@ -364,12 +407,13 @@ int run_companion(const Options& opts) {
             session.disconnect();
             return 3;
         }
-        if (opts.unpaired_access >= 0 && !libreecho::sendspin::apply_unpaired_access(
-                                              *persistence, unpaired_on)) {
+        if (opts.unpaired_access >= 0 && !persistence->store_unpaired_access(unpaired_on)) {
             std::fprintf(stderr, "sendspind: could not store the play-without-pairing setting\n");
             session.disconnect();
             return 3;
         }
+        if (opts.unpaired_access < 0 && !opts.dev_allow_unpaired)
+            unpaired_on = persistence->stored_unpaired_access().value_or(false);
     }
 #ifdef LE_SENDSPIND_CLOCK_TRACE
     // Development builds also log the SDK's per-chunk sync decisions.
@@ -377,6 +421,8 @@ int run_companion(const Options& opts) {
 #endif
     ::sendspin::SendspinClient client(cfg);
     if (persistence) client.set_persistence_provider(&*persistence);
+    // Before start(): the first client/hello already carries the value.
+    client.set_unpaired_access_enabled(unpaired_on);
     HostNetworkProvider network;
     client.set_network_provider(&network);
 
@@ -392,10 +438,19 @@ int run_companion(const Options& opts) {
         {::sendspin::SendspinCodecFormat::FLAC, 2, 48000, 16});
     player_cfg.audio_formats.push_back(
         {::sendspin::SendspinCodecFormat::PCM, 2, 48000, 16});
-    // Keep the SDK's default buffer (~1 MB, ~5 s of 48 kHz PCM). The server is
-    // asked to stay min_buffer_ms (500 ms) ahead, and that audio must fit the
-    // buffer: at 64 KiB (~270 ms advertised) a real server overran it and the
-    // SDK dropped most chunks ("Failed to send audio chunk").
+    // The server fills the buffer the player advertises, so that is how long music
+    // plays on when Wi-Fi drops. This size keeps the 800,000 bytes of LibreEcho 0.14.7,
+    // about 4 s of PCM and more of FLAC. The SDK advertises the smaller of two values:
+    //  - two thirds of this buffer, as each chunk also takes up its headers. That asks
+    //    for 1,200,000 bytes;
+    //  - half of the SDK's receive ring less 40 bytes of headers, for the longest chunk.
+    //    The ring is this buffer, 131,152 bytes for two of the longest messages, 4,992 for
+    //    two time bursts, and the state and time messages while the buffer is held: 6,016
+    //    a second at the interval above, for a second per 11,600 bytes begun of this
+    //    buffer. About 962,900 bytes are enough for that.
+    // It must also hold the min_buffer_ms (500 ms) the server is asked to stay ahead: a
+    // real server overran 64 KiB, and the SDK dropped most chunks.
+    player_cfg.audio_buffer_capacity = 1200000;
     // The server schedules a stream's first chunk only required_lead_time_ms
     // ahead, and drops what the player is not ready for. Starting the shared
     // engine's output from idle takes ~1.4 s on the Echo Dot, almost all of
@@ -405,6 +460,15 @@ int run_companion(const Options& opts) {
         ::sendspin::PlayerRoleConfig::pipeline_lead_time_ms(
             player_cfg.extra_startup_silence_ms) +
         kEngineOutputStartMs);
+    if (opts.soft_sync >= 0) {
+        // The choice may come from a build with other methods. The control socket shows
+        // the one in use.
+        if (::sendspin::PlayerRole::has_soft_sync_method(kSoftSyncMethods[opts.soft_sync]))
+            player_cfg.soft_sync_method = kSoftSyncMethods[opts.soft_sync];
+        else
+            std::fprintf(stderr, "sendspind: soft sync method %s is not in this build\n",
+                         le_soft_sync_names[opts.soft_sync]);
+    }
     ::sendspin::PlayerRole& player = client.add_player(player_cfg);
     player.set_listener(&listener);
     listener.set_role(&player);
@@ -445,12 +509,15 @@ int run_companion(const Options& opts) {
     if (!opts.control_socket.empty() && !control.open(opts.control_socket))
         std::fprintf(stderr, "sendspind: control socket %s unavailable\n",
                      opts.control_socket.c_str());
-    const auto handle_control = [&](const std::string& command, const char*,
+    const auto handle_control = [&](const std::string& command, const char* args,
                                     std::string* error) -> std::optional<std::string> {
         using libreecho::sendspin::json_string;
         if (command == "status") {
+            // Read before is_connected(), as the SDK asks: during a re-handshake
+            // it can already describe a session that is not active yet.
+            const bool paired = client.is_paired();
             const bool connected = client.is_connected();
-            const auto server = connected ? client.get_server_information() : std::nullopt;
+            const auto server = connected ? client.server_information() : std::nullopt;
             std::string data = "{";
             data += "\"listening\":";
             data += libreecho::sendspin::DiscoveryLease::port_listening("/proc/net", discovery_cfg.port)
@@ -461,10 +528,9 @@ int run_companion(const Options& opts) {
             data += connected ? "true" : "false";
             data += ",\"trust\":";
             data += !connected ? "null"
-                    : client.get_current_trust() == ::sendspin::ConnectionTrust::USER
-                        ? "\"paired\"" : "\"unpaired\"";
+                    : paired ? "\"paired\"" : "\"unpaired\"";
             data += ",\"server\":";
-            data += server ? json_string(server->name) : "null";
+            data += server ? json_string(std::string(server->name)) : "null";
             data += ",\"unpaired_access\":";
             data += unpaired_on ? "true" : "false";
             data += ",\"streaming\":";
@@ -475,15 +541,56 @@ int run_companion(const Options& opts) {
             data += ",\"muted\":";
             data += player.get_muted() ? "true" : "false";
             data += ",\"client_id\":" + json_string(client.client_id());
-            return data + "}";
+            // How the running stream is in sync, null without one: the SDK's stream, which
+            // goes on while the engine's is reopened. The readers' JSON helpers take whole
+            // numbers only, so the correction is in parts per billion.
+            const auto sync = player.sync_stats();
+            const auto clock = player.stream_info() ? client.clock_stats() : std::nullopt;
+            const auto number = [&data](const char* name, bool known, long long value) {
+                data += std::string(",\"") + name + "\":" + (known ? std::to_string(value) : "null");
+            };
+            number("sync_error_us", sync.has_value(), sync ? sync->error_us : 0);
+            number("correction_ppb", sync.has_value(),
+                   sync ? std::llround(sync->correction_ppm * 1000.0) : 0);
+            number("hard_syncs", sync.has_value(), sync ? sync->hard_syncs : 0);
+            number("underruns", sync.has_value(), sync ? sync->underruns : 0);
+#ifdef SENDSPIN_ENABLE_CONTINUOUS_SYNC
+            number("clipped_samples", sync.has_value(), sync ? sync->clipped_samples : 0);
+#else
+            number("clipped_samples", false, 0);
+#endif
+            number("clock_uncertainty_us", clock.has_value(), clock ? clock->uncertainty_us : 0);
+            number("clock_round_trip_us", clock.has_value(), clock ? clock->round_trip_us : 0);
+            std::string methods;
+            for (size_t i = 0; i < LE_SOFT_SYNC_COUNT; ++i) {
+                if (kSoftSyncMethods[i] == player.get_soft_sync_method())
+                    data += ",\"soft_sync\":" + json_string(le_soft_sync_names[i]);
+                if (::sendspin::PlayerRole::has_soft_sync_method(kSoftSyncMethods[i]))
+                    methods += (methods.empty() ? "" : ",") + json_string(le_soft_sync_names[i]);
+            }
+            return data + ",\"soft_sync_methods\":[" + methods + "]}";
+        }
+        if (command == "set_soft_sync") {
+            char name[16];
+            const int method =
+                json_get_string(args, "method", name, sizeof(name)) == 1 ? le_soft_sync_index(name) : -1;
+            if (method < 0) {
+                *error = "method must be continuous or whole_frame";
+                return std::nullopt;
+            }
+            if (!player.set_soft_sync_method(kSoftSyncMethods[method])) {
+                *error = "soft sync method not in this build";
+                return std::nullopt;
+            }
+            return "{\"soft_sync\":" + json_string(name) + "}";
         }
         if (command == "pairing_token") {
-            const auto token = client.pairing_token();
+            const auto token = client.client_pairing_token();
             if (!token) {
                 *error = "pairing token unavailable";
                 return std::nullopt;
             }
-            return "{\"token\":" + json_string(*token) + "}";
+            return "{\"token\":" + json_string(std::string(token->begin(), token->end())) + "}";
         }
         return std::nullopt;
     };
@@ -513,12 +620,13 @@ int run_companion(const Options& opts) {
 #ifdef LE_SENDSPIND_CLOCK_TRACE
             // Development-only (never in release builds): the time filter's
             // server->client map, sampled at two points (it is linear), and the
-            // last played-frame report, all on CLOCK_MONOTONIC (steady_clock).
+            // last played-frame report. All four times, mono_us included, are on
+            // the SDK's clock (CLOCK_MONOTONIC_RAW); the field names stay for
+            // the readers of older logs.
             if (client.is_time_synced()) {
                 if (FILE* log = std::fopen("/tmp/le-ss/clock-trace.log", "a")) {
-                    const long long mono = static_cast<long long>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    const long long mono =
+                        static_cast<long long>(::sendspin::SendspinClient::now_us());
                     std::fprintf(log, "mono_us=%lld c0=%lld c1=%lld reported=%llu report_us=%lld\n",
                                  mono, static_cast<long long>(client.get_client_time(0)),
                                  static_cast<long long>(client.get_client_time(1000000000000LL)),

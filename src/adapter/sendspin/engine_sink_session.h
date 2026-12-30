@@ -20,7 +20,7 @@
  *    above the previous generation; that persisted value is a later
  *    (pairing/persistence) task, not invented here.
  *
- *  * Thread safety. The SDK contract runs on_audio_write() on the sync-task
+ *  * Thread safety. The SDK contract runs on_audio_output() on the sync-task
  *    thread and the lifecycle callbacks (on_stream_start/on_stream_end) plus the
  *    feedback pump on the main loop, so this session is genuinely used by two
  *    threads. `mu_` serializes ALL session state (state_, next_generation_) AND
@@ -67,7 +67,7 @@ inline constexpr uint32_t kSessionMaxOpTimeoutMs = 50;
 // Re-arm budget after the engine drops the live generation (see rearm_stream()).
 // Each attempt that fails for a reason other than an OPEN still in progress
 // counts; a dead engine therefore costs at most this many attempts before the
-// companion waits for the next stream start instead of retrying forever.
+// companion waits for the next stream start or seek instead of retrying forever.
 inline constexpr uint32_t kRearmMaxFailures = 5;
 
 struct EngineSinkSessionConfig {
@@ -117,7 +117,9 @@ public:
 
     // Seek-clear / role removal / supersession: fence the live generation. No
     // further audio is accepted until a strictly higher start_stream().
-    SinkResult cancel_stream();
+    // `final_progress` as in EngineSink::cancel(); epoch 0 also when the engine
+    // had already dropped the generation.
+    SinkResult cancel_stream(EngineSinkTiming* final_progress = nullptr);
 
     // Fence and close the socket (disconnect / teardown).
     void disconnect();

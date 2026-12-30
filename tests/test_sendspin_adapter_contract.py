@@ -207,6 +207,7 @@ class AdapterCmakeContractTests(unittest.TestCase):
     def test_player_and_pcm_only(self) -> None:
         self.assertIn("SENDSPIN_ENABLE_PLAYER     ON", self.text)
         self.assertIn("SENDSPIN_ENABLE_OPUS       OFF", self.text)
+        self.assertIn("SENDSPIN_ENABLE_SOURCE     OFF", self.text)
         for role in ("CONTROLLER", "METADATA", "COLOR", "ARTWORK", "VISUALIZER"):
             self.assertRegex(self.text, rf"SENDSPIN_ENABLE_{role}\s+OFF")
         self.assertIn("BUILD_EXAMPLES             OFF", self.text)
@@ -489,6 +490,29 @@ class NativeBridgeCompanionTests(unittest.TestCase):
         src = (UI / "src/adapter/sendspind.cpp").read_text(encoding="utf-8")
         self.assertIn("set_network_provider(", src)
         self.assertIn("is_network_ready() override", src)
+        # The SDK asks in every pass of the main loop. The interfaces are looked at
+        # once a second: the interval and the time passed in are microseconds.
+        self.assertIn("constexpr int64_t kNetworkLookUs = 1000000;", src)
+        self.assertIn("NetworkReadiness readiness_{kNetworkLookUs};", src)
+        self.assertRegex(
+            src,
+            r"return readiness_\.at\(\s*"
+            r"std::chrono::duration_cast<std::chrono::microseconds>\(\s*"
+            r"std::chrono::steady_clock::now\(\)\.time_since_epoch\(\)\)\.count\(\),",
+        )
+
+    def test_companion_measures_the_clock_twice_a_second(self) -> None:
+        # Wi-Fi puts an error of its own on every measurement, so how closely two
+        # speakers agree depends on how many the clock averages. The SDK's default
+        # interval of 9 s stays: it sets how long a slow server may take to answer.
+        src = (UI / "src/adapter/sendspind.cpp").read_text(encoding="utf-8")
+        self.assertIn("cfg.time_burst_min_interval_ms = 500;", src)
+        self.assertNotIn("time_burst_interval_ms", src)
+
+    def test_companion_keeps_a_silent_connection_for_a_minute(self) -> None:
+        source = (UI / "src/adapter/sendspind.cpp").read_text(encoding="utf-8")
+        self.assertIn("cfg.liveness_timeout_ms = 60000;", source,
+                      "the SDK's own timeout is 30 s, half of what the player had before")
 
     def test_unpaired_access_is_opt_in_development_only(self) -> None:
         # Unpaired (Sentinel) access authenticates nothing. It is only
@@ -496,7 +520,14 @@ class NativeBridgeCompanionTests(unittest.TestCase):
         # and no service definition may pass that flag.
         src = (UI / "src/adapter/sendspind.cpp").read_text(encoding="utf-8")
         self.assertIn("bool dev_allow_unpaired = false;", src)
-        self.assertEqual(src.count("initial_unpaired_access_enabled = true"), 1)
+        # The SDK's switch is set in one place, from the owner's choice (on argv or
+        # stored) or the development flag.
+        self.assertEqual(src.count("set_unpaired_access_enabled("), 1)
+        self.assertIn("client.set_unpaired_access_enabled(unpaired_on);", src)
+        self.assertEqual(re.findall(r"unpaired_on = [^;]*;", src), [
+            "unpaired_on = opts.unpaired_access == 1 || opts.dev_allow_unpaired;",
+            "unpaired_on = persistence->stored_unpaired_access().value_or(false);",
+        ])
         self.assertIn("if (opts.dev_allow_unpaired) {", src)
         for path in UI.rglob("*"):
             if path.is_file() and path.suffix in {".service", ".sh", ".conf", ".init", ".rc"}:
@@ -508,14 +539,21 @@ class NativeBridgeCompanionTests(unittest.TestCase):
         # companion only once the owner has set it, so an older payload still
         # starts. Only an explicit "1" turns it on.
         daemon = (UI / "src/adapter/airplayd.c").read_text(encoding="utf-8")
-        self.assertIn('"--unpaired-access", setting ? "on" : "off"', daemon)
+        self.assertIn('argv[argc++] = "--unpaired-access";', daemon)
+        self.assertIn('argv[argc++] = setting ? "on" : "off";', daemon)
         self.assertIn("value[0] == '1'", daemon)
         self.assertIn('"set_sendspin_unpaired"', daemon)
         player = (UI / "src/adapter/sendspind.cpp").read_text(encoding="utf-8")
         self.assertIn('"--unpaired-access"', player)
-        self.assertIn("apply_unpaired_access(", player)
+        self.assertIn("->store_unpaired_access(", player)
         self.assertIn("int unpaired_access = -1;", player)
         self.assertIn("unpaired_access >= 0", player)
+
+    def test_player_is_built_with_both_soft_sync_methods(self) -> None:
+        # The owner chooses between them. Not forced, so a build may leave one out.
+        cmake = CMAKELISTS.read_text(encoding="utf-8")
+        for method in ("CONTINUOUS", "WHOLE_FRAME"):
+            self.assertRegex(cmake, rf'(?m)^set\(SENDSPIN_ENABLE_{method}_SYNC\s+ON\s+CACHE BOOL ""\)$')
 
     def test_bridge_is_not_linked_into_the_c99_daemon(self) -> None:
         makefile = MAKEFILE.read_text(encoding="utf-8")

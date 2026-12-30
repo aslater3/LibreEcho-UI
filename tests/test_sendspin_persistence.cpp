@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <string_view>
 #include <sys/stat.h>
 
 #include <sendspin/client.h>
@@ -44,7 +43,7 @@ static Started start_client(const std::string& path) {
     Started out;
     if (!client.start()) return out;
     out.client_id = client.client_id();
-    out.token = client.pairing_token().value_or("");
+    if (const auto token = client.client_pairing_token()) out.token.assign(token->begin(), token->end());
     client.stop();
     return out;
 }
@@ -66,26 +65,16 @@ static void put(const std::string& path, const char* key, const std::string& byt
     if (store) store->save(key, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
 }
 
-// The owner's play-without-pairing choice, as the SDK reads it back from the
-// stored pairing config.
+// The owner's play-without-pairing choice through one provider, as sendspind uses it.
 static bool set_unpaired(const std::string& path, bool enabled) {
     auto store = BlobStore::open(path, nullptr);
-    if (!store) return false;
-    SdkPersistence persistence(std::move(*store));
-    return libreecho::sendspin::apply_unpaired_access(persistence, enabled);
+    return store && SdkPersistence(std::move(*store)).store_unpaired_access(enabled);
 }
 
-static bool stored_unpaired(const std::string& path, bool* out) {
+static std::optional<bool> stored_unpaired(const std::string& path) {
     auto store = BlobStore::open(path, nullptr);
-    if (!store) return false;
-    SdkPersistence persistence(std::move(*store));
-    const auto blob = persistence.load_blob(::sendspin::persistence_keys::PAIR_CONFIG);
-    if (!blob) return false;
-    const auto config = ::sendspin::decode_pairing_config(
-        std::string_view(reinterpret_cast<const char*>(blob->data()), blob->size()));
-    if (!config) return false;
-    *out = config->unpaired_access_enabled;
-    return true;
+    if (!store) return std::nullopt;
+    return SdkPersistence(std::move(*store)).stored_unpaired_access();
 }
 
 int main() {
@@ -122,18 +111,24 @@ int main() {
     put(dir, "pairing_psk", "{\"v\":1,\"psk_id\":\"x\",\"psk\":\"short\"}");
     REQUIRE(!verify(dir, &why) && why == "pairing_psk", "bad Pairing PSK accepted");
 
-    // Play without pairing: stored as the SDK's pairing config, both ways, and an
-    // undecodable config is refused rather than overwritten.
+    // Corrupt pairing state that reaches the SDK unverified is still not replaced.
+    put(dir, "keypair", std::string(31, 'x'));
+    (void)start_client(dir);
+    REQUIRE(!verify(dir, &why) && why == "keypair", "corrupt identity replaced");
+
+    // Play without pairing: LibreEcho's own setting in the old SDK's config blob, both
+    // ways, and an undecodable config is refused rather than overwritten.
     const std::string choice = base + "/unpaired-state";
-    bool on = true;
-    REQUIRE(set_unpaired(choice, true), "play without pairing not stored on a new state");
-    REQUIRE(stored_unpaired(choice, &on) && on, "stored play without pairing not read back");
-    REQUIRE(set_unpaired(choice, false) && stored_unpaired(choice, &on) && !on,
+    REQUIRE(!stored_unpaired(choice), "a new state holds a choice");
+    REQUIRE(set_unpaired(choice, true) && stored_unpaired(choice) == true,
+            "play without pairing not stored on a new state");
+    REQUIRE(set_unpaired(choice, false) && stored_unpaired(choice) == false,
             "play without pairing not switched back off");
-    put(choice, ::sendspin::persistence_keys::PAIR_CONFIG, "{not json");
+    (void)start_client(choice);
+    REQUIRE(stored_unpaired(choice) == false, "starting the SDK dropped the choice");
+    put(choice, "pair_config", "{not json");
     REQUIRE(!set_unpaired(choice, true), "undecodable pairing config overwritten");
-    REQUIRE(!verify(choice, &why) && why == ::sendspin::persistence_keys::PAIR_CONFIG,
-            "undecodable pairing config accepted");
+    REQUIRE(!verify(choice, &why) && why == "pair_config", "undecodable pairing config accepted");
 
     const std::string cleanup = "rm -rf " + base;
     (void)!std::system(cleanup.c_str());

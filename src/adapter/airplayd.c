@@ -15,6 +15,7 @@
 #endif
 
 #include "adapter.h"
+#include "soft_sync.h"
 #include "log.h"
 #include "mdns_client.h"
 
@@ -105,6 +106,11 @@ struct airplay_ctx {
     uint64_t sendspin_started_ms;
     uint64_t sendspin_next_start_ms;
     uint64_t sendspin_backoff_ms;
+    /* The program the player was last started from and whether it was given a soft
+     * sync method; and the one that is too old to be given one. */
+    struct stat sendspin_program;
+    int sendspin_given_soft_sync;
+    struct stat sendspin_without_soft_sync;
     int enabled;
     int playing;
     char title[AIRPLAY_METADATA_FIELD_MAX + 1];
@@ -136,6 +142,8 @@ static volatile sig_atomic_t running = 1;
 #define SENDSPIN_BACKOFF_MIN_MS 1000u
 #define SENDSPIN_BACKOFF_MAX_MS 60000u
 #define SENDSPIN_HEALTHY_RUN_MS 30000u
+/* sendspind's exit code for a command line it does not understand. */
+#define SENDSPIN_EXIT_USAGE 2
 /* The engine's Sendspin sink, inside the runtime's shared audio directory. */
 #define SENDSPIN_SINK_RELATIVE "/run/libreecho-audio/sendspin.sock"
 /* The player's identity and pairings. One plain file: the boot-time data
@@ -143,6 +151,8 @@ static volatile sig_atomic_t running = 1;
 #ifndef SENDSPIN_STATE_FILE
 #define SENDSPIN_STATE_FILE "/data/libreecho/config/sendspin-state"
 #endif
+/* The player answers at once; waiting for it holds up every other request here. */
+#define SENDSPIN_CONTROL_TIMEOUT_MS 1000
 
 /* The AirPlay sandbox reaches ledd, and the shared D-Bus, through a bind
  * mount of the single socket file (see libreecho-airplayd.init). A bind mount pins the inode, so when
@@ -483,7 +493,7 @@ static void airplay_master_poll(struct airplay_ctx *ctx)
     ctx->applied_volume_time = v.st_ctim;
 }
 
-static int json_bool(const char *json, const char *key, int *value)
+static const char *json_field(const char *json, const char *key)
 {
     char needle[64];
     const char *p;
@@ -491,16 +501,25 @@ static int json_bool(const char *json, const char *key, int *value)
 
     n = snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (n < 0 || (size_t)n >= sizeof(needle))
-        return -1;
+        return NULL;
     p = strstr(json, needle);
     if (!p)
-        return -1;
+        return NULL;
     p = strchr(p + n, ':');
     if (!p)
-        return -1;
+        return NULL;
     ++p;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
         ++p;
+    return p;
+}
+
+static int json_bool(const char *json, const char *key, int *value)
+{
+    const char *p = json_field(json, key);
+
+    if (!p)
+        return -1;
     if (!strncmp(p, "true", 4)) {
         *value = 1;
         return 0;
@@ -1438,6 +1457,17 @@ static int reap(struct airplay_ctx *ctx)
              * soon after start backs off exponentially. */
             uint64_t now = airplay_monotonic_ms();
             ctx->sendspin_pid = -1;
+            /* The player comes with the audio payload, which can be older than this
+             * program. The choice stays stored for a newer one. */
+            if (ctx->sendspin_given_soft_sync && WIFEXITED(status) &&
+                WEXITSTATUS(status) == SENDSPIN_EXIT_USAGE &&
+                now - ctx->sendspin_started_ms < SENDSPIN_HEALTHY_RUN_MS) {
+                ctx->sendspin_without_soft_sync = ctx->sendspin_program;
+                ctx->sendspin_next_start_ms = now;
+                le_log_warn("airplayd: Sendspin player exited with code %d when given --soft-sync; "
+                            "starting it without", SENDSPIN_EXIT_USAGE);
+                continue;
+            }
             if (now - ctx->sendspin_started_ms >= SENDSPIN_HEALTHY_RUN_MS)
                 ctx->sendspin_backoff_ms = SENDSPIN_BACKOFF_MIN_MS;
             else if (ctx->sendspin_backoff_ms < SENDSPIN_BACKOFF_MAX_MS)
@@ -1556,30 +1586,38 @@ static int sendspin_unpaired_access(const struct airplay_ctx *ctx)
     return sendspin_unpaired_setting(ctx) == 1;
 }
 
-/* Stores the choice atomically, then restarts the player so it applies. */
-static int sendspin_set_unpaired(struct airplay_ctx *ctx, int enabled)
+/* Replaces the file at path in one step, or leaves it as it was. */
+static int store_sendspin_setting(const char *path, const char *text)
 {
-    char path[sizeof(ctx->sendspin_state) + 16], temp[sizeof(ctx->sendspin_state) + 20];
-    const char *text = enabled ? "1\n" : "0\n";
+    char temp[sizeof(((struct airplay_ctx *)0)->sendspin_state) + 20];
     size_t length = strlen(text);
     int fd;
 
-    if (snprintf(path, sizeof(path), "%s.unpaired", ctx->sendspin_state) >= (int)sizeof(path) ||
-        snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp))
+    if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp))
         return -1;
+    errno = ENOSPC;             /* a short write sets none */
     fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return -1;
-    if (write(fd, text, length) != (ssize_t)length || fsync(fd) != 0) {
-        close(fd);
-        unlink(temp);
+    if (fd < 0 || write(fd, text, length) != (ssize_t)length || fsync(fd) != 0 ||
+        rename(temp, path) != 0) {
+        le_log_error("airplayd: %s could not be stored: %s", path, strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+            unlink(temp);
+        }
         return -1;
     }
     close(fd);
-    if (rename(temp, path) != 0) {
-        unlink(temp);
+    return 0;
+}
+
+/* Stores the choice atomically, then restarts the player so it applies. */
+static int sendspin_set_unpaired(struct airplay_ctx *ctx, int enabled)
+{
+    char path[sizeof(ctx->sendspin_state) + 16];
+
+    if (snprintf(path, sizeof(path), "%s.unpaired", ctx->sendspin_state) >= (int)sizeof(path) ||
+        store_sendspin_setting(path, enabled ? "1\n" : "0\n") < 0)
         return -1;
-    }
     if (ctx->sendspin_pid > 0) {
         stop_child(&ctx->sendspin_pid);
         le_log_info("airplayd: Sendspin player stopped to apply the pairing setting");
@@ -1587,10 +1625,120 @@ static int sendspin_set_unpaired(struct airplay_ctx *ctx, int enabled)
     return 0;
 }
 
-static pid_t spawn_sendspin(const struct airplay_ctx *ctx)
+/* The method whose name text starts with, ended by end; NULL for any other text. */
+static const char *soft_sync_method(const char *text, char end)
+{
+    size_t i;
+
+    for (i = 0; i < LE_SOFT_SYNC_COUNT; ++i) {
+        size_t length = strlen(le_soft_sync_names[i]);
+        if (!strncmp(text, le_soft_sync_names[i], length) && text[length] == end)
+            return le_soft_sync_names[i];
+    }
+    return NULL;
+}
+
+/* The owner's soft sync method, kept beside the state file like the choice above:
+ * 1 with *method set, 0 when the owner has never chosen, -1 when the file is there
+ * but holds no method. Only a method that was read is passed to the player. */
+static int sendspin_soft_sync_setting(const struct airplay_ctx *ctx, const char **method)
+{
+    char path[sizeof(ctx->sendspin_state) + 16], value[16] = "";
+    ssize_t n;
+    int fd;
+
+    *method = NULL;
+    if (snprintf(path, sizeof(path), "%s.soft-sync", ctx->sendspin_state) >= (int)sizeof(path))
+        return -1;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    n = read(fd, value, sizeof(value) - 1);
+    close(fd);
+    if (n > 0)
+        *method = soft_sync_method(value, '\n');
+    if (*method && (size_t)n != strlen(*method) + 1)
+        *method = NULL;
+    return *method ? 1 : -1;
+}
+
+/* Hands the method to the running player: LE_ADAPTER_OK, LE_ADAPTER_ERR_CONNECT when
+ * it cannot have reached the player, LE_ADAPTER_ERR_REJECTED, or any other error once
+ * the player may have it. */
+static int tell_sendspin_soft_sync(const char *method)
+{
+    char args[64], reply[128] = "";
+    struct le_adapter *player;
+    int rc = LE_ADAPTER_ERR_CONNECT;
+
+    snprintf(args, sizeof(args), "{\"method\":\"%s\"}", method);
+    player = le_adapter_connect(LE_SENDSPIN_SOCK, SENDSPIN_CONTROL_TIMEOUT_MS);
+    if (player) {
+        le_adapter_set_io_timeout(player, SENDSPIN_CONTROL_TIMEOUT_MS);
+        rc = le_adapter_call(player, "set_soft_sync", args, reply, sizeof(reply));
+        le_adapter_close(player);
+    }
+    if (rc != LE_ADAPTER_OK)
+        le_log_error("airplayd: the Sendspin player did not confirm soft sync method %s: %s", method,
+                     rc == LE_ADAPTER_ERR_CONNECT ? strerror(errno) :
+                     rc == LE_ADAPTER_ERR_REJECTED ? reply : "no answer");
+    return rc;
+}
+
+/* Stores the method, then hands it to the running player, whose clock would need
+ * minutes to settle again after a restart. The old choice stays linked until the
+ * player has agreed: putting it back then needs no space on the disk. It only comes
+ * back when the player surely does not follow the new one. Returns NULL, or the error
+ * for the caller. */
+static const char *sendspin_set_soft_sync(struct airplay_ctx *ctx, const char *method)
+{
+    static const char not_stored[] = "Sendspin setting could not be stored";
+    char path[sizeof(ctx->sendspin_state) + 16], old[sizeof(ctx->sendspin_state) + 20];
+    char text[16];
+    int had_choice, rc;
+
+    if (snprintf(path, sizeof(path), "%s.soft-sync", ctx->sendspin_state) >= (int)sizeof(path) ||
+        snprintf(old, sizeof(old), "%s.old", path) >= (int)sizeof(old) ||
+        snprintf(text, sizeof(text), "%s\n", method) >= (int)sizeof(text))
+        return not_stored;
+    had_choice = (unlink(old) == 0 || errno == ENOENT) && link(path, old) == 0;
+    if (!had_choice && errno != ENOENT) {
+        le_log_error("airplayd: %s could not be kept as %s: %s", path, old, strerror(errno));
+        return not_stored;
+    }
+    if (store_sendspin_setting(path, text) < 0) {
+        unlink(old);
+        return not_stored;
+    }
+    rc = ctx->sendspin_pid > 0 ? tell_sendspin_soft_sync(method) : LE_ADAPTER_OK;
+    if (rc == LE_ADAPTER_ERR_CONNECT || rc == LE_ADAPTER_ERR_REJECTED) {
+        if ((had_choice ? rename(old, path) : unlink(path)) != 0)
+            le_log_error("airplayd: %s still holds soft sync method %s: %s", path, method,
+                         strerror(errno));
+        return rc == LE_ADAPTER_ERR_REJECTED ? "the Sendspin player refused the soft sync method"
+                                             : "the Sendspin player cannot be reached";
+    }
+    unlink(old);
+    return rc == LE_ADAPTER_OK ? NULL : LE_SOFT_SYNC_UNCONFIRMED;
+}
+
+/* Whether the program is the one that ended when it was given a soft sync method. Any
+ * other one, after a change of the payload, is given it again. */
+static int sendspin_too_old_for_soft_sync(const struct airplay_ctx *ctx, const struct stat *program)
+{
+    const struct stat *old = &ctx->sendspin_without_soft_sync;
+
+    return program->st_dev == old->st_dev && program->st_ino == old->st_ino &&
+           program->st_size == old->st_size &&
+           program->st_mtim.tv_sec == old->st_mtim.tv_sec &&
+           program->st_mtim.tv_nsec == old->st_mtim.tv_nsec;
+}
+
+static pid_t spawn_sendspin(struct airplay_ctx *ctx)
 {
     char name[96], path[256];
-    int setting;
+    const char *argv[12], *method;
+    int argc = 0, setting;
     pid_t pid;
 
     /* Advertise the device's own host name, as AirPlay does. */
@@ -1598,19 +1746,34 @@ static pid_t spawn_sendspin(const struct airplay_ctx *ctx)
         snprintf(name, sizeof(name), "LibreEcho");
     name[sizeof(name) - 1] = '\0';
     if (snprintf(path, sizeof(path), "%s%s", ctx->runtime_root, ctx->sendspin_path) >=
-        (int)sizeof(path))
+        (int)sizeof(path) || stat(path, &ctx->sendspin_program) != 0)
         return -1;
+    argv[argc++] = path;
+    argv[argc++] = "--run";
+    argv[argc++] = "--quiet";
+    argv[argc++] = "--name";
+    argv[argc++] = name;
+    argv[argc++] = "--state-file";
+    argv[argc++] = ctx->sendspin_state;
+    setting = sendspin_unpaired_setting(ctx);
+    if (setting >= 0) {
+        argv[argc++] = "--unpaired-access";
+        argv[argc++] = setting ? "on" : "off";
+    }
+    if (sendspin_soft_sync_setting(ctx, &method) < 0)
+        le_log_error("airplayd: no soft sync method can be read from %s.soft-sync; "
+                     "the Sendspin player starts with its default", ctx->sendspin_state);
+    ctx->sendspin_given_soft_sync =
+        method && !sendspin_too_old_for_soft_sync(ctx, &ctx->sendspin_program);
+    if (ctx->sendspin_given_soft_sync) {
+        argv[argc++] = "--soft-sync";
+        argv[argc++] = method;
+    }
+    argv[argc] = NULL;
     pid = fork();
     if (pid != 0)
         return pid;
-    setting = sendspin_unpaired_setting(ctx);
-    if (setting < 0)
-        execl(path, path, "--run", "--quiet", "--name", name,
-              "--state-file", ctx->sendspin_state, (char *)NULL);
-    else
-        execl(path, path, "--run", "--quiet", "--name", name,
-              "--state-file", ctx->sendspin_state,
-              "--unpaired-access", setting ? "on" : "off", (char *)NULL);
+    execv(path, (char *const *)argv);
     _exit(127);
 }
 
@@ -1871,7 +2034,8 @@ static int request(struct airplay_ctx *ctx, char *message,
     char command[64];
     char *args;
     unsigned long id;
-    int enabled;
+    const char *method, *error;
+    int enabled, soft_sync;
 
     if (le_adapter_parse_request(message, command, sizeof(command), &args, &id) < 0)
         return le_adapter_respond_err(response, response_size, 0, "malformed request");
@@ -1910,7 +2074,11 @@ static int request(struct airplay_ctx *ctx, char *message,
             return le_adapter_respond_err(response, response_size, id,
                                           "status response overflow");
         used = (size_t)length;
-        if (metadata_append_status(ctx, data, sizeof(data), &used) < 0 ||
+        soft_sync = sendspin_soft_sync_setting(ctx, &method);
+        if ((soft_sync && json_append_raw(data, sizeof(data), &used, ",\"sendspin_soft_sync\":") < 0) ||
+            (soft_sync > 0 && json_append_string(data, sizeof(data), &used, method) < 0) ||
+            (soft_sync < 0 && json_append_raw(data, sizeof(data), &used, "null") < 0) ||
+            metadata_append_status(ctx, data, sizeof(data), &used) < 0 ||
             json_append_raw(data, sizeof(data), &used, "}") < 0)
             return le_adapter_respond_err(response, response_size, id,
                                           "status response overflow");
@@ -1951,6 +2119,18 @@ static int request(struct airplay_ctx *ctx, char *message,
         sendspin_poll(ctx);
         le_log_info("airplayd: Sendspin play without pairing %s",
                     enabled ? "enabled" : "disabled");
+        return le_adapter_respond_ok(response, response_size, id, "{}");
+    }
+    if (!strcmp(command, "set_sendspin_soft_sync")) {
+        method = json_field(args, "method");
+        method = method && *method == '"' ? soft_sync_method(method + 1, '"') : NULL;
+        if (!method)
+            return le_adapter_respond_err(response, response_size, id,
+                                          "method must be continuous or whole_frame");
+        error = sendspin_set_soft_sync(ctx, method);
+        if (error)
+            return le_adapter_respond_err(response, response_size, id, error);
+        le_log_info("airplayd: Sendspin soft sync method %s", method);
         return le_adapter_respond_ok(response, response_size, id, "{}");
     }
     if (!strcmp(command, "reset_sendspin_pairing")) {

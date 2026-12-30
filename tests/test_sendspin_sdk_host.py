@@ -74,6 +74,12 @@ def compile_engine(platform, work, sanitize):
     # time and starved the SDK, a failure the 2-period device ring cannot have.
     if 'LE_FAKE_PCM_REALTIME' not in source:
         raise RuntimeError('Platform fake PCM lacks the real-time drain model')
+    writei = 'int pcm_writei(struct pcm *pcm, const void *data, unsigned int frame_count)\n{'
+    onsets = '        rt_log_onsets(pcm, data, accepted);\n'
+    if source.count(writei) != 1 or source.count(onsets) != 1:
+        raise RuntimeError('Platform fake PCM write contract changed')
+    source = source.replace(writei, f'#include "{UI / "tests/sendspin_click_log.h"}"\n{writei}')
+    source = source.replace(onsets, onsets + '        log_clicks(pcm, data, accepted);\n')
     source += '''
 /* Test-only calibration: the fake PCM has a known zero-latency model. This
  * linker wrapper is not part of the production engine or deployed artifact.

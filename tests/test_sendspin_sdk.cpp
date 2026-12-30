@@ -3,16 +3,16 @@
 // LibreEcho Sendspin adapter — Task 2 SDK feasibility fixture.
 //
 // This is a standalone (no GoogleTest) host fixture that drives the *real* pinned
-// sendspin-cpp RC1 SDK through its real player-role callbacks against the SDK's own
+// sendspin-cpp SDK through its real player-role callbacks against the SDK's own
 // real, strict, encrypted loopback server fixture (Noise KKpsk2 over a real
 // WebSocket). It exists to answer the feasibility questions the implementation plan
 // calls out for Task 2:
 //
-//   1. on_audio_write() must return BYTES, always a whole number of PCM frames, and
+//   1. on_audio_output() must return BYTES, always a whole number of PCM frames, and
 //      the sync task must consume that byte count and re-issue any unaccepted tail.
 //   2. The sink must be able to report notify_audio_played() with a *future* DAC
 //      finish timestamp (never "enqueue time"), and the role must keep advancing.
-//   3. on_audio_write() runs on the SDK sync thread; the other player callbacks run
+//   3. on_audio_output() runs on the SDK sync thread; the other player callbacks run
 //      on the main-loop thread.
 //   4. The SDK must leave initial synchronization and deliver decoded PCM (not just
 //      priming/underflow silence) — the fixture checks the payload bytes, not only a
@@ -28,7 +28,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace sendspin {
@@ -78,6 +80,7 @@ struct DacSinkListener : public PlayerRoleListener {
     std::atomic<size_t> offered_bytes{0};
     std::atomic<size_t> accepted_bytes{0};
     std::atomic<size_t> nonframe_lengths{0};   // SDK offered a non-frame-aligned length
+    std::atomic<size_t> other_formats{0};      // SDK offered a format it was not asked for
     std::atomic<size_t> nonframe_returns{0};   // our own return was not frame-aligned
     std::atomic<size_t> nonzero_payload_writes{0};
     std::atomic<size_t> notify_calls{0};
@@ -91,7 +94,12 @@ struct DacSinkListener : public PlayerRoleListener {
     std::atomic<size_t> stream_starts{0};
     std::atomic<size_t> stream_ends{0};
 
-    size_t on_audio_write(uint8_t* data, size_t length, uint32_t timeout_ms) override {
+    size_t on_audio_output(std::span<const uint8_t> data, const AudioFormat& format,
+                           uint32_t timeout_ms) override {
+        const size_t length = data.size();
+        if (format != AudioFormat{.sample_rate = kSampleRate, .channels = 2, .bits_per_sample = 16}) {
+            this->other_formats.fetch_add(1);
+        }
         if (this->calls.load() == 0) {
             this->write_tid = std::this_thread::get_id();
         }
@@ -287,14 +295,15 @@ int run_playback_with_feedback() {
     CHECK(sink.stream_ends.load() >= 1, "on_stream_end fired after teardown");
     CHECK(sink.end_tid == main_tid, "on_stream_end ran on the main-loop thread");
 
-    CHECK(sink.calls.load() > 0, "on_audio_write fired");
-    CHECK(sink.write_tid != main_tid, "on_audio_write ran on the SDK sync thread, not main loop");
+    CHECK(sink.calls.load() > 0, "on_audio_output fired");
+    CHECK(sink.write_tid != main_tid, "on_audio_output ran on the SDK sync thread, not main loop");
     CHECK(sink.nonframe_lengths.load() == 0, "SDK never offered a non-frame-aligned length");
+    CHECK(sink.other_formats.load() == 0, "every write named the advertised format");
     CHECK(sink.nonframe_returns.load() == 0, "sink return stayed whole-frame aligned");
     CHECK((sink.accepted_bytes.load() % kBytesPerFrame) == 0,
           "total accepted bytes are a whole number of frames");
     CHECK(sink.notify_calls.load() == sink.calls.load(),
-          "one notify_audio_played per accepted on_audio_write");
+          "one notify_audio_played per accepted on_audio_output");
     CHECK(sink.notified_frames.load() * kBytesPerFrame == sink.accepted_bytes.load(),
           "byte return -> frame accounting is exact (frames * 4 == accepted bytes)");
     CHECK(!sink.finish_not_increasing.load(), "DAC finish timestamps never go backwards");
@@ -356,14 +365,100 @@ int run_partial_byte_accept() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Test 3 — a server before aiosendspin 11.0.0, which Music Assistant 2.10.7 to
+// 2.10.13 ship: its group_id is a UUID and it does not cut long names. The Sendspin
+// spec has the client close the connection on both. LibreEcho's SDK patch 0011 keeps
+// it; this test goes when the patch does.
+// ---------------------------------------------------------------------------
+int run_older_server() {
+    constexpr uint16_t PORT = 19203;
+    constexpr size_t kTargetRealWrites = 6;
+    const std::string long_name(77, 'n');
+
+    DacSinkListener sink;
+    PairedClientBundle bundle(make_test_config(PORT));
+    SendspinClient& client = bundle.client();
+    PlayerRole& player = client.add_player(make_pcm_player_config());
+    player.set_listener(&sink);
+    sink.role = &player;
+
+    CHECK(bundle.start(), "client start()");
+
+    FakeEncryptedServerOptions options;
+    options.answer_time = true;
+    options.first_roles_json = R"(["player@v1"])";
+    // Replaces the short name the fixture sends. The client takes the name as it admits the server.
+    options.pre_activate_message =
+        R"({"type":"server/hello","payload":{"name":")" + long_name + R"("}})";
+    auto server = connect_pattern_server(bundle.peer, PORT, std::move(options));
+
+    const auto comes_true = [&](const std::function<bool()>& pred) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            pump_for(client, 2);
+        }
+        return pred();
+    };
+    const bool connects = comes_true([&] {
+        return client.is_connected() && client.is_time_synced() && client.server_information();
+    });
+    CHECK(connects, "a server name over 64 bytes keeps the connection");
+    if (!connects) {
+        return 1;
+    }
+    CHECK(client.server_information()->name == std::string_view(long_name).substr(0, 64),
+          "a server name over 64 bytes arrives cut to 64");
+
+    const auto send_group_update = [&](const std::string& name) {
+        server->send_app_json(
+            R"({"type":"group/update","payload":{"playback_state":"playing",)"
+            R"("group_id":"6f1c2f0e-5d0b-4c57-9a51-0c8a5a4f7d21","group_name":")" +
+            name + R"("}})");
+    };
+    // A group name that arrives on the open connection shows that its message was accepted.
+    const auto group_name_becomes = [&](std::string_view name) {
+        return comes_true(
+            [&] { return client.is_connected() && client.group_state().group_name == name; });
+    };
+
+    send_group_update("Kitchen");
+    const bool takes_uuid = group_name_becomes("Kitchen");
+    CHECK(takes_uuid, "a group_id that is a UUID keeps the connection");
+    if (!takes_uuid) {
+        return 1;
+    }
+    CHECK(client.group_state().group_id == std::string_view(),
+          "a group_id that is a UUID arrives empty");
+
+    send_group_update(long_name);
+    const bool cuts_group_name = group_name_becomes(std::string_view(long_name).substr(0, 64));
+    CHECK(cuts_group_name, "a group name over 64 bytes is cut and keeps the connection");
+    if (!cuts_group_name) {
+        return 1;
+    }
+
+    CHECK(server->send_app_json(stream_start_pcm_json()), "stream/start accepted");
+    pump_until(client, [&] { return sink.stream_starts.load() >= 1; });
+    feed_programme_audio(client, *server, sink, kTargetRealWrites);
+    CHECK(sink.nonzero_payload_writes.load() >= kTargetRealWrites, "an older server's audio plays");
+
+    client.disconnect(SendspinGoodbyeReason::SHUTDOWN);
+    pump_for(client, 400);
+
+    std::fprintf(stderr, "  [older server] real_writes=%zu\n", sink.nonzero_payload_writes.load());
+    return 0;
+}
+
 }  // namespace
 }  // namespace sendspin
 
 int main() {
     using namespace sendspin;
-    std::fprintf(stderr, "sendspin_adapter_tests: real pinned RC1 SDK player fixture\n");
+    std::fprintf(stderr, "sendspin_adapter_tests: real pinned SDK player fixture\n");
     run_playback_with_feedback();
     run_partial_byte_accept();
+    run_older_server();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "sendspin_adapter_tests: %d check(s) FAILED\n", g_failures);

@@ -96,6 +96,28 @@ void build_reset_ack(uint8_t* out, uint32_t status, uint32_t old_epoch,
     le_audio_sink_put_u32(p + 28, 0);
 }
 
+void build_error(uint8_t* out, uint32_t status, uint32_t epoch, uint32_t generation,
+                 uint32_t opcode) {
+    le_audio_sink_encode_header(out, LE_AUDIO_SINK_TYPE_ERROR,
+                                LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES);
+    uint8_t* p = out + LE_AUDIO_SINK_HEADER_BYTES;
+    le_audio_sink_put_u32(p + 0, status);
+    le_audio_sink_put_u32(p + 4, epoch);
+    le_audio_sink_put_u32(p + 8, generation);
+    le_audio_sink_put_u32(p + 12, opcode);
+    le_audio_sink_put_u32(p + 16, 0);
+}
+
+void build_progress(uint8_t* out, uint32_t epoch, uint32_t generation, uint64_t submitted) {
+    std::memset(out, 0, LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_PROGRESS_PAYLOAD_BYTES);
+    le_audio_sink_encode_header(out, LE_AUDIO_SINK_TYPE_PROGRESS,
+                                LE_AUDIO_SINK_PROGRESS_PAYLOAD_BYTES);
+    uint8_t* p = out + LE_AUDIO_SINK_HEADER_BYTES;
+    le_audio_sink_put_u32(p + 0, epoch);
+    le_audio_sink_put_u32(p + 4, generation);
+    le_audio_sink_put_u64(p + 16, submitted);
+}
+
 size_t drive_open(EngineSink& client, const std::string& path, uint32_t gen) {
     if (client.connect(path, 2000) != SinkResult::Ok) return 0;
     return client.open(gen, 2000) == SinkResult::Ok ? 1u : 0u;
@@ -256,6 +278,173 @@ void test_reset_ack_old_epoch() {
     }
 }
 
+// A refused progress request is no answer to the CANCEL sent with it, and a
+// missing one leaves the progress empty.
+void test_cancel_with_progress_replies() {
+    for (const bool refused : {true, false}) {
+        std::string path = unique_socket_path("ack");
+        const uint32_t gen = 6;
+        RawPeer peer;
+        CHECK(peer.start(path, [&](int fd) {
+                  uint8_t buf[4096];
+                  raw_recv(fd, buf, sizeof(buf));  // OPEN
+                  uint8_t ack[LE_AUDIO_SINK_HEADER_BYTES +
+                              LE_AUDIO_SINK_OPEN_ACK_PAYLOAD_BYTES];
+                  build_open_ack(ack, kEpoch, gen);
+                  raw_send(fd, ack, sizeof(ack));
+                  raw_recv(fd, buf, sizeof(buf));  // PROGRESS_REQ
+                  raw_recv(fd, buf, sizeof(buf));  // CANCEL
+                  if (refused) {
+                      uint8_t er[LE_AUDIO_SINK_HEADER_BYTES +
+                                 LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES];
+                      build_error(er, LE_AUDIO_SINK_ERR_STALE_GENERATION, kEpoch, gen,
+                                  LE_AUDIO_SINK_TYPE_PROGRESS_REQ);
+                      raw_send(fd, er, sizeof(er));
+                  }
+                  uint8_t ra[LE_AUDIO_SINK_HEADER_BYTES +
+                             LE_AUDIO_SINK_RESET_ACK_PAYLOAD_BYTES];
+                  build_reset_ack(ra, LE_AUDIO_SINK_OK, kEpoch, gen);
+                  raw_send(fd, ra, sizeof(ra));
+                  raw_recv(fd, buf, sizeof(buf));
+              }),
+              "raw peer start");
+        EngineSink client;
+        CHECK(drive_open(client, path, gen) == 1u, "open");
+        libreecho::sendspin::EngineSinkTiming progress{};
+        progress.epoch = 1;
+        CHECK(client.cancel(1000, &progress) == SinkResult::Ok, "CANCEL answered");
+        CHECK(!client.open_generation(), "the generation is fenced");
+        CHECK(progress.epoch == 0u, "no progress made up without an answer");
+        client.disconnect();
+        peer.stop();
+    }
+}
+
+// The engine reads nothing while it reopens its PCM. A DATA it then refuses for
+// a full queue is answered after the write gave up on it, so the refusal reaches
+// whichever request waits next.
+void test_late_data_refusal_reaches_progress() {
+    std::string path = unique_socket_path("ack");
+    const uint32_t gen = 5;
+    RawPeer peer;
+    CHECK(peer.start(path, [&](int fd) {
+              uint8_t buf[8192];
+              raw_recv(fd, buf, sizeof(buf));  // OPEN
+              uint8_t ack[LE_AUDIO_SINK_HEADER_BYTES +
+                          LE_AUDIO_SINK_OPEN_ACK_PAYLOAD_BYTES];
+              build_open_ack(ack, kEpoch, gen);
+              raw_send(fd, ack, sizeof(ack));
+              raw_recv(fd, buf, sizeof(buf));  // DATA
+              raw_recv(fd, buf, sizeof(buf));  // PROGRESS_REQ
+              uint8_t er[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES];
+              build_error(er, LE_AUDIO_SINK_ERR_CAPACITY, kEpoch, gen, LE_AUDIO_SINK_TYPE_DATA);
+              raw_send(fd, er, sizeof(er));
+              uint8_t pr[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_PROGRESS_PAYLOAD_BYTES];
+              build_progress(pr, kEpoch, gen, 1234u);
+              raw_send(fd, pr, sizeof(pr));
+              raw_recv(fd, buf, sizeof(buf));  // DATA again
+              uint8_t cr[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_CREDIT_PAYLOAD_BYTES];
+              build_credit(cr, kEpoch, gen, 0, LE_AUDIO_SINK_OK, 64u, 0);
+              raw_send(fd, cr, sizeof(cr));
+              raw_recv(fd, buf, sizeof(buf));
+          }),
+          "raw peer start");
+    EngineSink client;
+    CHECK(drive_open(client, path, gen) == 1u, "open");
+    CHECK(write_frames(client, 64, 20) == 0u, "no answer to the DATA yet");
+    libreecho::sendspin::EngineSinkTiming progress{};
+    CHECK(client.progress(&progress, 1000) == SinkResult::Ok && progress.submitted_frames == 1234u,
+          "the refused DATA does not stand in for the progress");
+    CHECK(client.open_generation(), "a full queue is no reason to give up the generation");
+    CHECK(write_frames(client, 64, 1000) == 64 * kBytesPerFrame,
+          "the refused DATA is offered again");
+    CHECK(client.accepted_frames() == 64u, "and counted once");
+    client.disconnect();
+    peer.stop();
+}
+
+void test_late_data_refusal_reaches_cancel() {
+    std::string path = unique_socket_path("ack");
+    const uint32_t gen = 5;
+    RawPeer peer;
+    CHECK(peer.start(path, [&](int fd) {
+              uint8_t buf[8192];
+              raw_recv(fd, buf, sizeof(buf));  // OPEN
+              uint8_t ack[LE_AUDIO_SINK_HEADER_BYTES +
+                          LE_AUDIO_SINK_OPEN_ACK_PAYLOAD_BYTES];
+              build_open_ack(ack, kEpoch, gen);
+              raw_send(fd, ack, sizeof(ack));
+              raw_recv(fd, buf, sizeof(buf));  // DATA
+              raw_recv(fd, buf, sizeof(buf));  // PROGRESS_REQ
+              raw_recv(fd, buf, sizeof(buf));  // CANCEL
+              uint8_t er[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES];
+              build_error(er, LE_AUDIO_SINK_ERR_CAPACITY, kEpoch, gen, LE_AUDIO_SINK_TYPE_DATA);
+              raw_send(fd, er, sizeof(er));
+              uint8_t pr[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_PROGRESS_PAYLOAD_BYTES];
+              build_progress(pr, kEpoch, gen, 1234u);
+              raw_send(fd, pr, sizeof(pr));
+              uint8_t ra[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_RESET_ACK_PAYLOAD_BYTES];
+              build_reset_ack(ra, LE_AUDIO_SINK_OK, kEpoch, gen);
+              raw_send(fd, ra, sizeof(ra));
+              raw_recv(fd, buf, sizeof(buf));
+          }),
+          "raw peer start");
+    EngineSink client;
+    CHECK(drive_open(client, path, gen) == 1u, "open");
+    CHECK(write_frames(client, 64, 20) == 0u, "no answer to the DATA yet");
+    libreecho::sendspin::EngineSinkTiming progress{};
+    CHECK(client.cancel(1000, &progress) == SinkResult::Ok,
+          "the refused DATA is no answer to the CANCEL");
+    CHECK(!client.open_generation(), "the generation is fenced");
+    CHECK(progress.submitted_frames == 1234u, "the final progress is read");
+    client.disconnect();
+    peer.stop();
+}
+
+// The OPEN after a seek meets the refusals of what was sent before it: of a DATA,
+// and of a progress request for the generation it supersedes. Only the refusal of
+// an OPEN answers it.
+void test_late_refusals_reach_open() {
+    std::string path = unique_socket_path("ack");
+    const uint32_t gen = 5;
+    RawPeer peer;
+    CHECK(peer.start(path, [&](int fd) {
+              uint8_t buf[8192];
+              raw_recv(fd, buf, sizeof(buf));  // OPEN
+              uint8_t ack[LE_AUDIO_SINK_HEADER_BYTES +
+                          LE_AUDIO_SINK_OPEN_ACK_PAYLOAD_BYTES];
+              build_open_ack(ack, kEpoch, gen);
+              raw_send(fd, ack, sizeof(ack));
+              raw_recv(fd, buf, sizeof(buf));  // DATA
+              raw_recv(fd, buf, sizeof(buf));  // OPEN of the next generation
+              uint8_t er[LE_AUDIO_SINK_HEADER_BYTES + LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES];
+              build_error(er, LE_AUDIO_SINK_ERR_CAPACITY, kEpoch, gen, LE_AUDIO_SINK_TYPE_DATA);
+              raw_send(fd, er, sizeof(er));
+              build_error(er, LE_AUDIO_SINK_ERR_STALE_GENERATION, kEpoch, gen,
+                          LE_AUDIO_SINK_TYPE_PROGRESS_REQ);
+              raw_send(fd, er, sizeof(er));
+              build_open_ack(ack, kEpoch, gen + 1);
+              raw_send(fd, ack, sizeof(ack));
+              raw_recv(fd, buf, sizeof(buf));  // OPEN, refused this time
+              build_error(er, LE_AUDIO_SINK_ERR_ALREADY_OPEN, kEpoch, gen + 1, LE_AUDIO_SINK_TYPE_OPEN);
+              raw_send(fd, er, sizeof(er));
+              raw_recv(fd, buf, sizeof(buf));
+          }),
+          "raw peer start");
+    EngineSink client;
+    CHECK(drive_open(client, path, gen) == 1u, "open");
+    CHECK(write_frames(client, 64, 20) == 0u, "no answer to the DATA yet");
+    CHECK(client.open(gen + 1, 1000) == SinkResult::Ok,
+          "refusals of earlier messages are no answer to the OPEN");
+    CHECK(client.generation() == gen + 1 && client.accepted_frames() == 0u,
+          "the new generation starts empty");
+    CHECK(client.open(gen + 2, 1000) == SinkResult::Rejected &&
+              client.last_error() == LE_AUDIO_SINK_ERR_ALREADY_OPEN,
+          "a refused OPEN still fails");
+    client.disconnect();
+    peer.stop();
+}
+
 // ---------------------------------------------------------------------------
 // F3 — CREDIT accepted_frames must be consistent with the acked prefix.
 // ---------------------------------------------------------------------------
@@ -361,6 +550,10 @@ int main() {
                  "test_sendspin_ack_validation: reply-validation regressions\n");
     test_finish_ack_epoch();
     test_reset_ack_old_epoch();
+    test_cancel_with_progress_replies();
+    test_late_data_refusal_reaches_progress();
+    test_late_data_refusal_reaches_cancel();
+    test_late_refusals_reach_open();
     test_credit_accepted_frames();
     test_non_frame_aligned_length_rejected();
 

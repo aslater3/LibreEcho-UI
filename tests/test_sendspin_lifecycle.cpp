@@ -109,6 +109,53 @@ void test_seek_clear_cancel_fences_and_reopen_accepts() {
     server.stop();
 }
 
+// The engine names no counts in RESET_ACK and none for a fenced generation, so
+// the CANCEL itself brings back how much of it had reached the hardware.
+void test_cancel_brings_back_the_final_progress() {
+    std::string path = unique_socket_path("life");
+    EngineServer server;
+    CHECK(server.start(path), "server start");
+
+    EngineSink client;
+    CHECK(client.connect(path, 2000) == SinkResult::Ok, "connect");
+    CHECK(client.open(1, 2000) == SinkResult::Ok, "open gen 1");
+    CHECK(write_frames(client, 512, 2000) == 512 * kBytesPerFrame,
+          "gen 1 source accepted");
+    server.with_sink([&](le_audio_sink* sink) {
+        std::vector<int16_t> out(192 * 2);
+        uint64_t first = 0;
+        CHECK(le_audio_sink_render(sink, out.data(), 192, &first) == 192u, "render");
+        CHECK(le_audio_sink_commit(sink, server.epoch(), 1, 192) == LE_AUDIO_SINK_OK,
+              "192 frames handed to the hardware");
+    });
+
+    EngineSinkTiming final_progress{};
+    CHECK(client.cancel(2000, &final_progress) == SinkResult::Ok, "cancel ok");
+    CHECK(!client.open_generation(), "cancel with progress still fences");
+    CHECK(final_progress.epoch == server.epoch() && final_progress.generation == 1u,
+          "progress of the cancelled generation");
+    CHECK(final_progress.submitted_frames == 192u, "frames handed to the hardware");
+
+    // The engine lost the generation first: it refuses the progress request,
+    // which must not be taken for its answer to the CANCEL.
+    CHECK(client.open(2, 2000) == SinkResult::Ok, "open gen 2");
+    server.with_sink([&](le_audio_sink* sink) {
+        (void)le_audio_sink_cancel(sink, server.epoch(), 2);
+    });
+    const SinkResult plain = client.cancel(2000);
+    CHECK(client.open(3, 2000) == SinkResult::Ok, "open gen 3");
+    server.with_sink([&](le_audio_sink* sink) {
+        (void)le_audio_sink_cancel(sink, server.epoch(), 3);
+    });
+    const SinkResult with_progress = client.cancel(2000, &final_progress);
+    CHECK(with_progress == plain, "same outcome with and without the progress request");
+    CHECK(final_progress.epoch == 0u, "no progress of a generation the engine lost");
+    CHECK(client.open(4, 2000) == SinkResult::Ok, "open gen 4");
+
+    client.disconnect();
+    server.stop();
+}
+
 void test_role_removal_before_data() {
     std::string path = unique_socket_path("life");
     EngineServer server;
@@ -195,6 +242,7 @@ int main() {
                  "test_sendspin_lifecycle: generation lifecycle vs real engine\n");
     test_natural_finish_no_fake_completion();
     test_seek_clear_cancel_fences_and_reopen_accepts();
+    test_cancel_brings_back_the_final_progress();
     test_role_removal_before_data();
     test_engine_restart_new_epoch_rejects_predecessor();
     test_disconnect_fences_current_generation();

@@ -6,6 +6,7 @@
 // engine listener (the Platform airplay audio_sink.c) and pins:
 //   * --help prints usage and exits 0;
 //   * an unknown / incomplete option set is rejected with exit 2 (bounded args);
+//   * --soft-sync takes the two method names only, and only with --run;
 //   * --check against a live engine opens a generation, verifies readiness and
 //     shuts down cleanly with exit 0 and a truthful "ready engine=" line;
 //   * --check against a dead socket fails closed with exit 1;
@@ -64,6 +65,22 @@ int main() {
     // Out-of-range bounded arg: exit 2.
     CHECK(run_cmd(shq(bin) + " --check --op-timeout 999999", &out) == 2,
           "out-of-range --op-timeout exits 2");
+
+    CHECK(run_cmd(shq(bin) + " --run --soft-sync fast", &out) == 2 &&
+              out.find("--soft-sync must be") != std::string::npos,
+          "unknown --soft-sync method exits 2");
+    CHECK(run_cmd(shq(bin) + " --run --soft-sync", &out) == 2 &&
+              out.find("--soft-sync must be") != std::string::npos,
+          "--soft-sync without a method exits 2");
+    for (const char* method : {"continuous", "whole_frame"}) {
+        CHECK(run_cmd(shq(bin) + " --check --soft-sync " + method, &out) == 2 &&
+                  out.find("--soft-sync applies only to --run") != std::string::npos,
+              "--soft-sync without --run exits 2");
+        // Past the options, --run fails for want of the SDK.
+        CHECK(run_cmd(shq(bin) + " --run --soft-sync " + method, &out) == 2 &&
+                  out.find("no Sendspin SDK") != std::string::npos,
+              "--soft-sync takes both method names");
+    }
 
     // Live engine: --check connects, opens, verifies and shuts down.
     std::string path = unique_socket_path("companion");

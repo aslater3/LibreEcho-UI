@@ -4,7 +4,7 @@
 //
 // Unlike ui/tests/test_sendspin_sdk.cpp (which drives the SDK against a *mock*
 // sink listener), this file binds the *real* SdkPlayerListener + the *real*
-// EngineSinkSession to the *real* RC1 SDK PlayerRole and the *real* compiled
+// EngineSinkSession to the *real* SDK PlayerRole and the *real* compiled
 // C99 engine (Platform airplay audio_sink.c). It is the regression net for the
 // three Task 5 defects:
 //
@@ -14,7 +14,7 @@
 //      buffered frames: a double finish-delay), and never enqueue time.
 //   P2 natural-tail lifecycle — a natural server stream/end must let the engine
 //      drain its queued tail, while a role removal / disconnect must fence and
-//      drop. The pinned RC1 public API is checked for a discriminator.
+//      drop. The pinned public API is checked for a discriminator.
 //   P4 SDK-linked loopback — client connection, player-role registration and
 //      main-loop pumping against a loopback fake server, with real PCM accepted
 //      by the real engine and real feedback derived from the engine's cursors.
@@ -22,7 +22,7 @@
 // No host hardware, /run path or device node is touched; every socket lives
 // under a short private scratch dir.
 
-#include "lifecycle_test_fixtures.h"   // real RC1 client + strict encrypted fake server
+#include "lifecycle_test_fixtures.h"   // real SDK client + strict encrypted fake server
 #include "sendspin_engine_fixture.h"   // real compiled C99 engine server
 
 #include "engine_sink_session.h"
@@ -38,7 +38,7 @@
 #include <thread>
 #include <vector>
 
-using namespace sendspin;  // RC1 SDK
+using namespace sendspin;  // The pinned SDK
 using libreecho::sendspin::EngineSinkSession;
 using libreecho::sendspin::EngineSinkSessionConfig;
 using libreecho::sendspin::EngineSinkTiming;
@@ -88,8 +88,8 @@ std::vector<int16_t> ramp_pcm(size_t frame_count, uint64_t first_frame) {
 }
 
 // Fraction of consecutive pairs whose left channel advances by the ramp step,
-// measured over the non-silent part (the SDK primes with silence and may
-// duplicate/drop a frame for fine sync correction, which the ramp tolerates).
+// measured over the non-silent part (the SDK primes with silence). Its soft sync
+// resamples the audio, so that a step can be rounded to one more or less.
 double ramp_step_fraction(const std::vector<int16_t>& interleaved) {
     size_t begin = 0;
     while (begin + 1 < interleaved.size() && interleaved[begin * 2] == 0 &&
@@ -99,13 +99,27 @@ double ramp_step_fraction(const std::vector<int16_t>& interleaved) {
     if (interleaved.size() < begin + 2) return 0.0;
     size_t ok = 0, total = 0;
     for (size_t i = begin; i + 1 < interleaved.size() / 2; ++i) {
-        const int diff = static_cast<int>(interleaved[(i + 1) * 2]) -
-                         static_cast<int>(interleaved[i * 2]);
+        const auto step =
+            static_cast<int16_t>(interleaved[(i + 1) * 2] - interleaved[i * 2]);
         ++total;
-        if (diff == 7 || diff == 7 - 0x10000) ++ok;
+        if (step >= 6 && step <= 8) ++ok;
     }
     return total == 0 ? 0.0
                       : static_cast<double>(ok) / static_cast<double>(total);
+}
+
+// Offers interleaved PCM as the SDK's sync thread does. Returns accepted bytes.
+size_t offer_pcm(SdkPlayerListener& listener, const std::vector<int16_t>& pcm) {
+    return listener.on_audio_output(
+        {reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size() * sizeof(int16_t)},
+        SdkPlayerListener::kEngineFormat, 1000);
+}
+
+// The engine's clock, CLOCK_MONOTONIC.
+int64_t engine_clock_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 EngineSinkSessionConfig make_session_config(const std::string& path) {
@@ -128,7 +142,7 @@ public:
         : server_(server), epoch_(epoch), generation_(generation) {}
 
     void start() {
-        t0_us_ = platform_time_us();
+        t0_us_ = engine_clock_us();
         run_.store(true);
         thread_ = std::thread([this] { loop(); });
     }
@@ -142,7 +156,10 @@ public:
 
     uint64_t played() const { return played_.load(); }
     uint64_t submitted() const { return submitted_.load(); }
-    uint64_t rendered_frames() const { return (uint64_t)captured_.size(); }
+    uint64_t rendered_frames() {
+        std::lock_guard<std::mutex> guard(capture_mu_);
+        return captured_.size();
+    }
     std::vector<int16_t> captured() {
         std::lock_guard<std::mutex> g(capture_mu_);
         return captured_;
@@ -153,7 +170,7 @@ private:
         int16_t scratch[LE_AUDIO_SINK_MAX_DATA_FRAMES * 2];
         while (run_.load()) {
             if (!freeze_.load()) {
-                const int64_t elapsed_us = platform_time_us() - t0_us_;
+                const int64_t elapsed_us = engine_clock_us() - t0_us_;
                 const uint64_t target =
                     (uint64_t)std::max<int64_t>(elapsed_us, 0) * kRate / 1000000u;
                 server_.with_sink([&](le_audio_sink* sink) {
@@ -222,13 +239,16 @@ void test_feedback_pair_is_the_played_cursor_finish() {
 
     SdkPlayerListener listener(session, &player);
     listener.on_stream_start();
+    // The SDK's clock runs a fixed 12.2 s ahead of the engine's here, so every
+    // timestamp below is exact; test_sendspin_clock_conversion moves it.
+    constexpr int64_t kSdkAheadUs = 12'200'000;
+    listener.set_clock_sampler(
+        [] { return libreecho::sendspin::ClockPair{1'000, 1'001 + kSdkAheadUs, 1'002}; });
 
     // Deterministic fake PCM: 2048 frames accepted by the engine.
     const size_t kFrames = 2048;
     std::vector<int16_t> pcm = ramp_pcm(kFrames, 0);
-    const size_t accepted =
-        listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),
-                                kFrames * kFrameBytes, 1000);
+    const size_t accepted = offer_pcm(listener, pcm);
     BRIDGE_CHECK(accepted == kFrames * kFrameBytes,
                  "engine acknowledged all offered frames");
 
@@ -264,10 +284,11 @@ void test_feedback_pair_is_the_played_cursor_finish() {
     BRIDGE_CHECK(listener.last_report_frames() == kPlayed,
                  "reported the played-cursor delta, not the accepted total");
     BRIDGE_CHECK(listener.last_report_timestamp_us() ==
-                     (int64_t)(kTailFinishUs - in_flight_us),
+                     (int64_t)(kTailFinishUs - in_flight_us) + kSdkAheadUs,
                  "reported the played cursor's finish (tail endpoint backed off "
                  "by the in-flight hardware frames)");
-    BRIDGE_CHECK(listener.last_report_timestamp_us() != (int64_t)kTailFinishUs,
+    BRIDGE_CHECK(listener.last_report_timestamp_us() !=
+                     (int64_t)kTailFinishUs + kSdkAheadUs,
                  "did not report the whole submitted tail's finish");
 
     // The SDK's own arithmetic (sync_task.cpp) is
@@ -279,7 +300,7 @@ void test_feedback_pair_is_the_played_cursor_finish() {
         listener.last_report_timestamp_us() +
         (int64_t)((accepted_frames - kPlayed) * 1000000ull / kRate);
     BRIDGE_CHECK(derived_endpoint ==
-                     (int64_t)(kTailFinishUs + queued * 1000000ull / kRate),
+                     (int64_t)(kTailFinishUs + queued * 1000000ull / kRate) + kSdkAheadUs,
                  "SDK-derived endpoint == engine tail endpoint (no double delay)");
 
     // Exactly once: no second report without a played-cursor advance.
@@ -298,7 +319,8 @@ void test_feedback_pair_is_the_played_cursor_finish() {
     }), "advance playhead");
     BRIDGE_CHECK(listener.pump_feedback(), "second report emitted");
     BRIDGE_CHECK(listener.last_report_frames() == (uint32_t)(kHw - kPlayed) &&
-                     listener.last_report_timestamp_us() == (int64_t)kTailFinishUs,
+                     listener.last_report_timestamp_us() ==
+                         (int64_t)kTailFinishUs + kSdkAheadUs,
                  "second report = remaining delta at the tail endpoint");
     BRIDGE_CHECK(listener.reported_frames() == kHw,
                  "cumulative reported frames == engine played cursor");
@@ -356,9 +378,7 @@ void test_timing_error_is_never_filled_with_local_time() {
 
     const size_t kFrames = 2048;
     std::vector<int16_t> pcm = ramp_pcm(kFrames, 0);
-    BRIDGE_CHECK(listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),
-                                         kFrames * kFrameBytes, 1000) ==
-                     kFrames * kFrameBytes,
+    BRIDGE_CHECK(offer_pcm(listener, pcm) == kFrames * kFrameBytes,
                  "engine acknowledged all offered frames");
 
     const uint32_t epoch = session.epoch();
@@ -405,9 +425,7 @@ void test_uncalibrated_engine_still_reports_progress() {
 
     const size_t kFrames = 2048;
     std::vector<int16_t> pcm = ramp_pcm(kFrames, 0);
-    const size_t accepted =
-        listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),
-                                kFrames * kFrameBytes, 1000);
+    const size_t accepted = offer_pcm(listener, pcm);
     BRIDGE_CHECK(accepted == kFrames * kFrameBytes,
                  "engine acknowledged all offered frames");
 
@@ -432,16 +450,10 @@ void test_uncalibrated_engine_still_reports_progress() {
                      t.finish_us == 0 && t.played_frames == kPlayed,
                  "engine published a played cursor with no horizon");
 
-    const auto before = std::chrono::steady_clock::now();
+    const int64_t before_us = SendspinClient::now_us();
     BRIDGE_CHECK(listener.pump_feedback(),
                  "played frames reported even without an engine forecast");
-    const auto after = std::chrono::steady_clock::now();
-    const int64_t before_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                  before.time_since_epoch())
-                                  .count();
-    const int64_t after_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                 after.time_since_epoch())
-                                 .count();
+    const int64_t after_us = SendspinClient::now_us();
     BRIDGE_CHECK(listener.last_report_frames() == kPlayed,
                  "reported exactly the played-frame delta");
     BRIDGE_CHECK(listener.last_report_timestamp_us() >= before_us &&
@@ -481,9 +493,7 @@ void test_natural_tail_is_reported_exactly_once() {
 
     const size_t kFrames = 4096;
     std::vector<int16_t> pcm = ramp_pcm(kFrames, 0);
-    BRIDGE_CHECK(listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),
-                                         kFrames * kFrameBytes, 1000) ==
-                     kFrames * kFrameBytes,
+    BRIDGE_CHECK(offer_pcm(listener, pcm) == kFrames * kFrameBytes,
                  "2048 periods accepted");
 
     const uint32_t epoch = session.epoch();
@@ -574,10 +584,7 @@ void test_server_mute_is_source_only_and_ramped() {
 
     const size_t kFrames = 1000;
     const std::vector<int16_t> loud(kFrames * 2, 10000);
-    auto offer = [&](std::vector<int16_t>& pcm) {
-        return listener.on_audio_write(reinterpret_cast<uint8_t*>(pcm.data()),
-                                       pcm.size() * sizeof(int16_t), 1000);
-    };
+    auto offer = [&](const std::vector<int16_t>& pcm) { return offer_pcm(listener, pcm); };
 
     std::vector<int16_t> a = loud;
     BRIDGE_CHECK(offer(a) == kFrames * kFrameBytes, "unmuted block accepted");
@@ -603,6 +610,7 @@ void test_server_mute_is_source_only_and_ramped() {
 
     // A new stream while muted starts silent, with no ramp from full level.
     listener.on_mute_changed(true);
+    listener.on_stream_end(::sendspin::SendspinStreamEndReason::NATURAL);
     listener.on_stream_start();
     std::vector<int16_t> d = loud;
     BRIDGE_CHECK(offer(d) == kFrames * kFrameBytes, "new-stream block accepted");
@@ -705,7 +713,7 @@ public:
 
 std::string activate_without_player_json() {
     return R"({"type":"server/activate","payload":{"activities":["playback"],)"
-           R"("active_roles":["controller@v1"]}})";
+           R"("active_roles":[]}})";
 }
 
 SendspinClientConfig make_client_config(uint16_t port) {
@@ -798,14 +806,16 @@ bool pump_bridge_until(SendspinClient& client, SdkPlayerListener& listener,
 }
 
 // Feed real ramp PCM through the SDK until the engine has accepted `target`
-// frames, or a bounded deadline expires.
+// frames and the SDK has placed audio in time, or a bounded deadline expires.
+// Before it has, the SDK keeps a starved output fed with silence, without end
+// (docs/playback-sync.md of the SDK, LOAD_CHUNK).
 void feed_until_accepted(SendspinClient& client, BridgeServer& server,
                          EngineSinkSession& session, SdkPlayerListener& listener,
-                         uint64_t target) {
+                         const PlayerRole& player, uint64_t target) {
     int64_t ts = platform_time_us() + 100 * 1000;
     uint64_t sent = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
-    while (session.accepted_frames() < target &&
+    while ((session.accepted_frames() < target || !player.sync_stats()) &&
            std::chrono::steady_clock::now() < deadline) {
         server.send_ramp_pcm(ts, 960, sent);
         ts += 20 * 1000;
@@ -813,24 +823,47 @@ void feed_until_accepted(SendspinClient& client, BridgeServer& server,
         listener.pump_feedback();
         pump_for(client, 20);
     }
+    BRIDGE_CHECK(player.sync_stats().has_value(), "the SDK placed audio in time");
 }
 
 // Bounded wait for the SDK sync thread to go idle: returns the accepted-frame
 // count once it has been observed unchanged across several short intervals (or
 // the deadline expires). Used before sampling engine queue state so the
-// measurement is not taken while a feeder is still advancing it.
-uint64_t wait_accepted_stable(EngineSinkSession& session, int max_ms) {
+// measurement is not taken while a feeder is still advancing it. `interval`
+// passes the 25 ms from one look to the next.
+uint64_t wait_accepted_stable(EngineSinkSession& session, int max_ms,
+                              const std::function<void()>& interval) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(max_ms);
     uint64_t last = session.accepted_frames();
     int stable = 0;
     while (std::chrono::steady_clock::now() < deadline && stable < 4) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        interval();
         const uint64_t now = session.accepted_frames();
         stable = (now == last) ? stable + 1 : 0;
         last = now;
     }
     return last;
+}
+
+// What the SDK's resampler holds back at most: the 32 frames past the one it
+// writes (docs/playback-sync.md of the SDK, "Continuous"). It hands them over when
+// the output is about to run dry, which can be after the DAC has stopped. More in
+// the queue would be audio the SDK pushes at an output that takes none.
+constexpr uint64_t kMaxHeldBackFrames = 32;
+
+// Lets the DAC play all the SDK was fed, then stops and joins it. Stopped earlier,
+// it would leave the SDK to fill the queue with the rest. Returns the frames in the
+// queue once the SDK sync thread is idle.
+uint64_t stop_idle_dac(BridgeRig& rig) {
+    (void)wait_accepted_stable(*rig.session, 1000, [&] {
+        pump_bridge_for(rig.bundle->client(), *rig.listener, 25);
+    });
+    rig.dac->stop();
+    (void)wait_accepted_stable(*rig.session, 1000, [] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    });
+    return engine_queued(rig.engine);
 }
 
 // Deterministic queued tail: the fake DAC has been stopped+joined (so nothing
@@ -839,13 +872,11 @@ uint64_t wait_accepted_stable(EngineSinkSession& session, int max_ms) {
 // path. Returns the frames the engine acknowledged. The engine queue then holds
 // at least this many unrendered frames, so a lifecycle callback's effect on the
 // queue is measured deterministically rather than sampled out from under an
-// asynchronous drainer.
+// asynchronous drainer. The burst is as large as the queue, which takes as many
+// fewer frames of it as the resampler has handed over since the DAC stopped.
 size_t push_deterministic_tail(SdkPlayerListener& listener,
                                size_t burst_frames) {
-    std::vector<int16_t> burst = ramp_pcm(burst_frames, 1'000'000);
-    const size_t bytes = burst_frames * kFrameBytes;
-    return listener.on_audio_write(reinterpret_cast<uint8_t*>(burst.data()),
-                                   bytes, 1000);
+    return offer_pcm(listener, ramp_pcm(burst_frames, 1'000'000));
 }
 
 // P4 + P2: connect the real SDK to a real loopback server, register the player
@@ -882,7 +913,7 @@ int run_sdk_bridge_lifecycle(bool expect_gap_blocked) {
                                               rig.session->generation());
         rig.dac->start();
         feed_until_accepted(rig.bundle->client(), *rig.server, *rig.session,
-                            *rig.listener, 4096);
+                            *rig.listener, *rig.player, 4096);
 
         BRIDGE_CHECK(rig.session->accepted_frames() >= 4096,
                      "P4: the real engine accepted decoded PCM from the SDK sync thread");
@@ -904,19 +935,20 @@ int run_sdk_bridge_lifecycle(bool expect_gap_blocked) {
         // through the same real listener -> session -> engine path. The queued
         // tail is then exactly known (>= the burst), not a racy sample taken
         // while the asynchronous drainer may have already emptied the queue.
-        rig.dac->stop();
-        (void)wait_accepted_stable(*rig.session, 1000);
+        const uint64_t held_back = stop_idle_dac(rig);
         constexpr size_t kBurstFrames = 4096;
         const size_t burst_acked =
             push_deterministic_tail(*rig.listener, kBurstFrames);
-        BRIDGE_CHECK(burst_acked == kBurstFrames * kFrameBytes,
+        BRIDGE_CHECK(held_back <= kMaxHeldBackFrames,
+                     "P2: the SDK pushed no more than its resampler held back");
+        BRIDGE_CHECK(burst_acked == (kBurstFrames - held_back) * kFrameBytes,
                      "P2: deterministic burst accepted by the real engine");
         const uint64_t queued_before = engine_queued(rig.engine);
         BRIDGE_CHECK(queued_before >= kBurstFrames,
                      "P2: a deterministic queued tail exists before stream/end");
         const bool connected_at_natural = rig.bundle->client().is_connected();
 
-        BRIDGE_CHECK(rig.server->send_app_json(R"({"type":"stream/end"})"),
+        BRIDGE_CHECK(rig.server->send_app_json(R"({"type":"stream/end","payload":{}})"),
                      "P2: natural stream/end accepted");
         pump_bridge_until(rig.bundle->client(), *rig.listener,
                           [&] { return rig.listener->stream_ends() >= 1; }, 3000);
@@ -935,11 +967,11 @@ int run_sdk_bridge_lifecycle(bool expect_gap_blocked) {
                      "natural end preserves the queued tail through the typed SDK callback");
         if (expect_gap_blocked) {
             // Required behaviour: a NATURAL end must let the engine drain its
-            // queued tail. The pinned RC1 callback cannot tell the two causes
+            // queued tail. The pinned SDK callback cannot tell the two causes
             // apart, so it cancels and the tail is dropped: this is the pin.
             BLOCKED_CHECK(queued_after == queued_before,
                           "P2: natural stream/end must keep the queued tail for "
-                          "the engine to drain (pinned RC1 on_stream_end() cannot "
+                          "the engine to drain (pinned SDK on_stream_end() cannot "
                           "tell a natural end from a role removal, so it cancels)");
             BLOCKED_CHECK(connected_at_natural,
                           "P2: the client is still connected, yet the callback "
@@ -982,15 +1014,16 @@ int run_sdk_bridge_lifecycle(bool expect_gap_blocked) {
                                               rig.session->generation());
         rig.dac->start();
         feed_until_accepted(rig.bundle->client(), *rig.server, *rig.session,
-                            *rig.listener, 2048);
+                            *rig.listener, *rig.player, 2048);
         // Deterministic barrier: stop+join the drainer, let the SDK sync thread
         // idle, then push a bounded burst so the queued tail is exactly known.
-        rig.dac->stop();
-        (void)wait_accepted_stable(*rig.session, 1000);
+        const uint64_t held_back = stop_idle_dac(rig);
         constexpr size_t kBurstFrames = 4096;
         const size_t burst_acked =
             push_deterministic_tail(*rig.listener, kBurstFrames);
-        BRIDGE_CHECK(burst_acked == kBurstFrames * kFrameBytes,
+        BRIDGE_CHECK(held_back <= kMaxHeldBackFrames,
+                     "P2b: the SDK pushed no more than its resampler held back");
+        BRIDGE_CHECK(burst_acked == (kBurstFrames - held_back) * kFrameBytes,
                      "P2b: deterministic burst accepted by the real engine");
         const uint64_t queued_before = engine_queued(rig.engine);
         BRIDGE_CHECK(queued_before >= kBurstFrames,
@@ -1002,6 +1035,8 @@ int run_sdk_bridge_lifecycle(bool expect_gap_blocked) {
                           [&] { return rig.listener->stream_ends() >= 1; }, 3000);
         BRIDGE_CHECK(rig.listener->stream_ends() >= 1,
                      "P2b: on_stream_end fired for the role removal");
+        BRIDGE_CHECK(rig.bundle->client().is_connected(),
+                     "P2b: the role removal, not a disconnect, ended the stream");
         BRIDGE_CHECK(!rig.session->streaming(),
                      "P2b: the role removal fenced the live generation");
         // Cancellation must suppress stale frames: the fenced session accepts

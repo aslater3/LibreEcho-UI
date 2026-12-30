@@ -11,6 +11,9 @@ namespace libreecho::sendspin {
 
 namespace {
 
+// Holds key material as hex.
+using FileText = std::basic_string<char, std::char_traits<char>, WipingAllocator<char>>;
+
 bool write_all(int fd, const char* data, size_t length) {
     while (length > 0) {
         const ssize_t n = ::write(fd, data, length);
@@ -72,7 +75,7 @@ std::optional<BlobStore> BlobStore::open(const std::string& path, std::string* e
         if (errno == ENOENT) return BlobStore(path, {});
         return fail("state file unreadable or a symlink");
     }
-    std::string text;
+    FileText text;
     bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
     if (ok && st.st_uid != ::geteuid()) ok = false;
     if (ok && (st.st_mode & 077) != 0) ok = false;
@@ -96,7 +99,7 @@ std::optional<BlobStore> BlobStore::open(const std::string& path, std::string* e
     while (at < text.size()) {
         const size_t end = text.find('\n', at);
         if (end == std::string::npos) return fail("state file corrupt (unterminated line)");
-        const std::string line = text.substr(at, end - at);
+        const FileText line = text.substr(at, end - at);
         at = end + 1;
         if (first) {
             if (line != kVersionLine) return fail("state file corrupt (version)");
@@ -105,12 +108,12 @@ std::optional<BlobStore> BlobStore::open(const std::string& path, std::string* e
         }
         const size_t space = line.find(' ');
         if (space == std::string::npos) return fail("state file corrupt (line)");
-        const std::string key = line.substr(0, space);
-        const std::string hex = line.substr(space + 1);
+        const std::string key(line.data(), space);
+        const FileText hex = line.substr(space + 1);
         if (!valid_key(key) || blobs.count(key) != 0 || hex.size() % 2 != 0 ||
             hex.size() / 2 > kMaxBlobBytes)
             return fail("state file corrupt (entry)");
-        std::vector<uint8_t> blob(hex.size() / 2);
+        Blob blob(hex.size() / 2);
         for (size_t i = 0; i < blob.size(); ++i) {
             const int hi = hex_value(hex[2 * i]), lo = hex_value(hex[2 * i + 1]);
             if (hi < 0 || lo < 0) return fail("state file corrupt (hex)");
@@ -125,13 +128,14 @@ std::optional<BlobStore> BlobStore::open(const std::string& path, std::string* e
 std::optional<std::vector<uint8_t>> BlobStore::load(const std::string& key) const {
     const auto it = blobs_.find(key);
     if (it == blobs_.end()) return std::nullopt;
-    return it->second;
+    return std::vector<uint8_t>(it->second.begin(), it->second.end());
 }
 
-bool BlobStore::write(const Blobs& blobs) const {
+bool BlobStore::replace(Blobs next) {
     static const char digits[] = "0123456789abcdef";
-    std::string text = std::string(kVersionLine) + "\n";
-    for (const auto& [key, blob] : blobs) {
+    FileText text = kVersionLine;
+    text += '\n';
+    for (const auto& [key, blob] : next) {
         text += key;
         text += ' ';
         for (const uint8_t b : blob) {
@@ -151,6 +155,8 @@ bool BlobStore::write(const Blobs& blobs) const {
         ::unlink(temp.c_str());
         return false;
     }
+    // From here on the file holds the new state, whatever the directory sync says.
+    blobs_ = std::move(next);
     const int dir = ::open(dirname_of(path_).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return false;
     ok = ::fsync(dir) == 0;
@@ -161,10 +167,8 @@ bool BlobStore::write(const Blobs& blobs) const {
 bool BlobStore::save(const std::string& key, const uint8_t* data, size_t length) {
     if (!valid_key(key) || length > kMaxBlobBytes || (length > 0 && data == nullptr)) return false;
     Blobs next = blobs_;
-    next[key] = std::vector<uint8_t>(data, data + length);
-    if (!write(next)) return false;
-    blobs_ = std::move(next);
-    return true;
+    next[key] = Blob(data, data + length);
+    return replace(std::move(next));
 }
 
 bool BlobStore::erase(const std::string& key) {
@@ -172,9 +176,7 @@ bool BlobStore::erase(const std::string& key) {
     if (blobs_.count(key) == 0) return true;
     Blobs next = blobs_;
     next.erase(key);
-    if (!write(next)) return false;
-    blobs_ = std::move(next);
-    return true;
+    return replace(std::move(next));
 }
 
 }  // namespace libreecho::sendspin

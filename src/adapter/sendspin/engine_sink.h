@@ -134,7 +134,11 @@ public:
     // Fence the live generation (seek-clear / role removal). Unrendered frames
     // are discarded by the engine; already-rendered frames are untouched. The
     // client is disarmed until a strictly higher generation is OPENed.
-    SinkResult cancel(uint32_t timeout_ms);
+    // `final_progress` (optional) receives how far the generation had got: the
+    // engine is asked in the same breath, as it answers for no fenced generation
+    // and says nothing about it in RESET_ACK. Left with epoch 0 when no answer
+    // came.
+    SinkResult cancel(uint32_t timeout_ms, EngineSinkTiming* final_progress = nullptr);
 
     // Query engine progress for the live generation into `out`.
     SinkResult progress(EngineSinkTiming* out, uint32_t timeout_ms);
@@ -166,6 +170,8 @@ private:
 
     SinkResult parse_progress_locked(const uint8_t* payload, uint32_t length, EngineSinkTiming* out);
     SinkResult pending_credit_locked(const uint8_t* payload, uint32_t length);
+    // Whether this ERROR refuses the pending DATA; the offer is then free again.
+    bool take_data_refusal_locked(const uint8_t* payload, uint32_t length);
     SinkResult await_pending_locked(int64_t deadline_us);
     void commit_pending_locked();
     void close_socket_locked();
