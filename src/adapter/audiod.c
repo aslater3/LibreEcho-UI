@@ -166,6 +166,14 @@ struct snd_ctl_elem_value {
 #define LE_CHIRP_LOW_HZ 880.0
 #define LE_CHIRP_HIGH_HZ 1320.0
 #define LE_CHIRP_AMPLITUDE 4200.0
+/*
+ * Alarm and timer ring.  The chirp level is right for an acknowledgement but
+ * far too quiet for something that has to wake or alert someone (it is the
+ * same -18 dBFS as a button press).  The ring is requested with "ring":true
+ * and plays at about -7 dBFS peak, still scaled by the master volume in the
+ * engine and well clear of clipping.
+ */
+#define LE_RING_AMPLITUDE 14700.0
 
 /*
  * Cue rate limit.
@@ -230,6 +238,8 @@ struct audio_hw {
     char pcm_path[64];
     struct audio_control master;
     struct audio_control capture;
+    struct audio_control dif1[8]; /* Read-only exact differential input observations. */
+    struct audio_control micpga[4]; /* Exact Radar ADC controls, never guessed by score. */
     struct audio_control capture_switch;
     struct audio_control amplifier_switch;
     int have_card_info;
@@ -242,6 +252,7 @@ struct audio_hw {
        something asks.  Used to notice an outside writer changing the mixer. */
     int requested_volume;
     int volume_guard_warned;
+    long long guard_due_ms;
     int reference_ready;
     int volume_publish_pending;
     long long last_volume_retry_ms;
@@ -298,6 +309,11 @@ struct audio_hw {
     int reply_volume_custom;
     int reply_volume;
     long long last_reply_check_ms;
+    /* Residual media level while ducked (percent), persisted.  0: the
+     * engine's compiled default applies; 1: duck_percent is the owner's. */
+    int duck_percent_custom;
+    int duck_percent;
+    long long last_duck_check_ms;
     /* Owner equaliser (half-dB per band) and speaker boost (0/3/6 dB),
      * persisted; the preset name is display only. */
     int eq_halves[LE_EQ_BANDS];
@@ -765,6 +781,28 @@ static int enumerate_controls(struct audio_hw *audio)
             info.type != SNDRV_CTL_ELEM_TYPE_INTEGER64)
             continue;
         consider_control(&audio->master, &ids[i], &info, 0);
+        {
+            static const char *const names[4] = {
+                "ADC_A MICPGA Volume Ctrl", "ADC_B MICPGA Volume Ctrl",
+                "ADC_C MICPGA Volume Ctrl", "ADC_D MICPGA Volume Ctrl"
+            };
+            unsigned int adc;
+            for (adc = 0; adc < 4; ++adc)
+                if (!strcmp((const char *)ids[i].name, names[adc]))
+                    select_control(&audio->micpga[adc], &ids[i], &info);
+        }
+        {
+            static const char *const names[8] = {
+                "ADC_A DIF1_L Input Gain", "ADC_A DIF1_R Input Gain",
+                "ADC_B DIF1_L Input Gain", "ADC_B DIF1_R Input Gain",
+                "ADC_C DIF1_L Input Gain", "ADC_C DIF1_R Input Gain",
+                "ADC_D DIF1_L Input Gain", "ADC_D DIF1_R Input Gain"
+            };
+            unsigned int channel;
+            for (channel = 0; channel < 8; ++channel)
+                if (!strcmp((const char *)ids[i].name, names[channel]))
+                    select_control(&audio->dif1[channel], &ids[i], &info);
+        }
         consider_control(&audio->capture, &ids[i], &info, 1);
         consider_control(&audio->capture_switch, &ids[i], &info, 2);
     }
@@ -981,6 +1019,24 @@ static int volume_leveling_apply(int enabled);
 #endif
 static int reply_volume_load(int *volume);
 static int reply_volume_publish(int custom, int volume);
+/* Media duck under higher-priority audio (voice turns, announcements): the
+ * owner's residual media level in percent, persisted as decimal 0..100.  A
+ * missing or invalid file means the engine's compiled default applies;
+ * while a level is set it is published beside master.volume as duck.volume
+ * in the same form. */
+#ifndef LE_DUCK_PERCENT_PATH
+#define LE_DUCK_PERCENT_PATH "/data/libreecho/config/duck-percent"
+#endif
+#ifndef LE_DUCK_PERCENT_RUNTIME_PATH
+#define LE_DUCK_PERCENT_RUNTIME_PATH "/run/libreecho-audio/duck.volume"
+#endif
+/* What the engine applies while duck.volume is absent (its compiled
+ * MEDIA_DUCK_Q15 default, ~25 percent). */
+#define LE_DUCK_ENGINE_DEFAULT 25
+static int duck_percent_load(int *percent);
+static int duck_percent_publish(int custom, int percent);
+static int owner_file_write(const char *path, const char *text, mode_t mode, int durable);
+static int owner_file_remove(const char *path);
 /* Owner equaliser (four bands) and speaker boost.  audiod owns both: the
  * choice is persisted here (absent while flat / 0 dB) and published into the
  * audio runtime root as tone.conf (schema 2) and boost.conf, which the engine
@@ -1011,7 +1067,10 @@ static void owner_tone_log(const int halves[LE_EQ_BANDS], const char *preset);
 static int audio_set_volume(struct audio_hw *audio, int volume);
 static int airplay_media_active(void);
 
-static void refresh_state(struct audio_hw *audio)
+static int micpga_snapshot(const struct audio_hw *, int [4][2]);
+static int micpga_count(const struct audio_hw *);
+
+static void refresh_state_mode(struct audio_hw *audio, int maintain)
 {
     long long value;
     int reference_ok = 0;
@@ -1028,7 +1087,7 @@ static void refresh_state(struct audio_hw *audio)
         reference_ok = is_speaker_pcm_volume(&audio->master) &&
                        reference >= min && reference <= max && value == reference;
         /* Physical PCM remains at 0 dB even while sender media plays. */
-        if (!reference_ok && audio->requested_volume >= 0) {
+        if (maintain && !reference_ok && audio->requested_volume >= 0) {
             int warn = !audio->volume_guard_warned;
             if (warn)
                 le_log_warn("audiod: physical reference changed: raw %lld of %lld..%lld; restoring unity",
@@ -1046,17 +1105,36 @@ static void refresh_state(struct audio_hw *audio)
         audio->output_available = reference_ok && !audio->volume_publish_pending &&
                                   audio->master.found &&
                                   access(audio->pcm_path, F_OK) == 0;
-    if (read_control_value(audio, &audio->capture, &value) == 0) {
+    /* Radar gain is the requested configuration, not an inverse of a lossy
+     * hardware mapping or a guessed single ADC. Actual values are separate. */
+    if (!micpga_count(audio) && read_control_value(audio, &audio->capture, &value) == 0) {
         long long min = audio->capture.info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64
-                      ? audio->capture.info.value.integer64.min
-                      : audio->capture.info.value.integer.min;
+                      ? audio->capture.info.value.integer64.min : audio->capture.info.value.integer.min;
         long long max = audio->capture.info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64
-                      ? audio->capture.info.value.integer64.max
-                      : audio->capture.info.value.integer.max;
+                      ? audio->capture.info.value.integer64.max : audio->capture.info.value.integer.max;
         audio->gain = percent_from_range(value, min, max);
     }
     if (read_control_value(audio, &audio->capture_switch, &value) == 0)
         audio->muted = audio->capture_switch.mute_semantics ? (value != 0) : (value == 0);
+}
+
+/* Maintenance callers retain the native speaker reference guard. */
+static void refresh_state(struct audio_hw *audio) { refresh_state_mode(audio, 1); }
+
+/* Run maintenance independently of status and bound poll by the remaining
+ * interval. A busy socket or EINTR must not restart the guard clock. */
+static int reference_guard_wait(struct audio_hw *audio, long long now_ms)
+{
+    if (now_ms <= 0) {
+        refresh_state(audio);
+        audio->guard_due_ms = 0;
+        return VOLUME_GUARD_POLL_MS;
+    }
+    if (audio->guard_due_ms && now_ms >= audio->guard_due_ms)
+        refresh_state(audio);
+    if (now_ms >= audio->guard_due_ms)
+        audio->guard_due_ms = now_ms + VOLUME_GUARD_POLL_MS;
+    return (int)(audio->guard_due_ms - now_ms);
 }
 
 static int amplifier_active(const struct audio_hw *audio)
@@ -1152,6 +1230,94 @@ static int audio_set_volume(struct audio_hw *audio, int volume)
     audio->volume_publish_pending = 0;
     audio->volume_guard_warned = 0;
     return 0;
+}
+
+/* Radar's four stereo PGAs are one array setting, not the single control
+ * selected by the generic capture score. Match exact names AND metadata.
+ * Missing/partial/unknown metadata never authorizes a partial board write. */
+static int micpga_count(const struct audio_hw *audio)
+{
+    int i, count = 0;
+    for (i = 0; i < 4; ++i) count += !!audio->micpga[i].found;
+    return count;
+}
+
+static int micpga_snapshot(const struct audio_hw *audio, int raw[4][2])
+{
+    int i, channel;
+    if (audio->ctl_fd < 0 || micpga_count(audio) != 4) return -1;
+    for (i = 0; i < 4; ++i) {
+        const struct audio_control *control = &audio->micpga[i];
+        struct snd_ctl_elem_value value;
+        if (control->info.type != SNDRV_CTL_ELEM_TYPE_INTEGER ||
+            control->info.count != 2 || control->info.value.integer.min != 0 ||
+            control->info.value.integer.max != 80 ||
+            !(control->info.access & SNDRV_CTL_ELEM_ACCESS_READ)) return -1;
+        memset(&value, 0, sizeof(value)); value.id = control->id;
+        if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) < 0) return -1;
+        for (channel = 0; channel < 2; ++channel) {
+            long v = value.value.integer.value[channel];
+            if (v < 0 || v > 80) return -1;
+            raw[i][channel] = (int)v;
+        }
+    }
+    return 0;
+}
+
+
+static int micpga_json(const struct audio_hw *audio, char *out, size_t size)
+{
+    int raw[4][2] = {{0}}, i, consistent = 1;
+    int available = micpga_snapshot(audio, raw) == 0;
+    if (!available)
+        return snprintf(out, size, "\"micpga_available\":false,");
+    for (i = 0; i < 4; ++i)
+        if (raw[i][0] != raw[0][0] || raw[i][1] != raw[0][0]) consistent = 0;
+    return snprintf(out, size,
+        "\"micpga_available\":%s,\"micpga_consistent\":%s,"
+        "\"micpga_0\":%d,\"micpga_1\":%d,\"micpga_2\":%d,\"micpga_3\":%d,"
+        "\"micpga_4\":%d,\"micpga_5\":%d,\"micpga_6\":%d,\"micpga_7\":%d,",
+        available ? "true" : "false", available && consistent ? "true" : "false",
+        raw[0][0], raw[0][1], raw[1][0], raw[1][1],
+        raw[2][0], raw[2][1], raw[3][0], raw[3][1]);
+}
+
+/* Installed SOC_SINGLE(max1) reports BOOLEAN for these names; INTEGER is
+ * also supported when an equivalent native provider supplies exact metadata.
+ * Observe all eight or publish unavailable; never write these controls. */
+static int dif1_snapshot(const struct audio_hw *audio, int raw[8])
+{
+    int observed[8], i;
+    if (audio->ctl_fd < 0) return -1;
+    for (i = 0; i < 8; ++i) {
+        const struct audio_control *c = &audio->dif1[i];
+        struct snd_ctl_elem_value value;
+        long n;
+        if (!c->found || (c->info.type != SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
+            c->info.type != SNDRV_CTL_ELEM_TYPE_INTEGER) || c->info.count != 1 ||
+            c->info.value.integer.min != 0 || c->info.value.integer.max != 1 ||
+            !(c->info.access & SNDRV_CTL_ELEM_ACCESS_READ)) return -1;
+        memset(&value, 0, sizeof(value)); value.id = c->id;
+        if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) < 0) return -1;
+        n = value.value.integer.value[0];
+        if (n < 0 || n > 1) return -1;
+        observed[i] = (int)n;
+    }
+    memcpy(raw, observed, sizeof(observed));
+    return 0;
+}
+
+static int dif1_json(const struct audio_hw *audio, char *out, size_t size)
+{
+    int raw[8], n;
+    if (dif1_snapshot(audio, raw) < 0)
+        n = snprintf(out, size, "\"dif1_available\":false,");
+    else n = snprintf(out, size,
+        "\"dif1_available\":true,\"dif1_0\":%d,\"dif1_1\":%d,"
+        "\"dif1_2\":%d,\"dif1_3\":%d,\"dif1_4\":%d,\"dif1_5\":%d,"
+        "\"dif1_6\":%d,\"dif1_7\":%d,",
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+    return n >= 0 && (size_t)n < size ? n : -1;
 }
 
 static int audio_set_gain(struct audio_hw *audio, int gain)
@@ -1303,6 +1469,9 @@ static void audio_init(struct audio_hw *audio, int card)
     audio->reply_volume_custom = reply_volume_load(&audio->reply_volume) == 0;
     if (reply_volume_publish(audio->reply_volume_custom, audio->reply_volume) < 0)
         le_log_warn("audiod: reply volume could not be published");
+    audio->duck_percent_custom = duck_percent_load(&audio->duck_percent) == 0;
+    if (duck_percent_publish(audio->duck_percent_custom, audio->duck_percent) < 0)
+        le_log_warn("audiod: duck percent could not be published");
     owner_tone_load(audio->eq_halves, audio->eq_preset);
     audio->boost_db = owner_boost_load();
     if (owner_tone_publish(audio->eq_halves) < 0)
@@ -1497,6 +1666,46 @@ static int reply_volume_publish(int custom, int volume)
         return -1;
     }
     return 0;
+}
+
+static int duck_percent_load(int *percent)
+{
+    char text[8];
+    int fd = open(LE_DUCK_PERCENT_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    ssize_t n;
+
+    if (fd < 0)
+        return -1;
+    n = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    text[n] = '\0';
+    return parse_level_text(text, percent);
+}
+
+/* Atomic, fsynced 0600 write of the owner's choice; engine default removes it. */
+static int duck_percent_save(int custom, int percent)
+{
+    char text[8];
+
+    if (!custom)
+        return owner_file_remove(LE_DUCK_PERCENT_PATH);
+    snprintf(text, sizeof(text), "%d\n", percent);
+    return owner_file_write(LE_DUCK_PERCENT_PATH, text, 0600, 1);
+}
+
+/* Drive the engine's runtime file.  Returns 0 when it matches the choice. */
+static int duck_percent_publish(int custom, int percent)
+{
+    char text[8];
+
+    if (!custom)
+        return owner_file_remove(LE_DUCK_PERCENT_RUNTIME_PATH);
+    if (ensure_volume_directory() < 0)
+        return -1;
+    snprintf(text, sizeof(text), "%d\n", percent);
+    return owner_file_write(LE_DUCK_PERCENT_RUNTIME_PATH, text, 0640, 0);
 }
 
 /* Write text to path atomically (temp in the same directory, then rename).
@@ -1769,7 +1978,7 @@ static int write_tone_fd(int fd)
 }
 
 static int write_chirp_fd(int fd, double first_hz, double second_hz,
-                          unsigned int ms)
+                          unsigned int ms, double amplitude)
 {
     unsigned char buffer[LE_TONE_CHUNK_FRAMES * LE_TONE_CHANNELS *
                          sizeof(int16_t)];
@@ -1800,7 +2009,7 @@ static int write_chirp_fd(int fd, double first_hz, double second_hz,
                 ramp = (double)index / (double)edge;
             else if (index + edge > total)
                 ramp = (double)(total - index) / (double)edge;
-            value = (int16_t)(sin(phase) * LE_CHIRP_AMPLITUDE * ramp);
+            value = (int16_t)(sin(phase) * amplitude * ramp);
             phase += 2.0 * 3.14159265358979323846 * hz /
                      (double)LE_PCM_RATE;
             if (phase >= 2.0 * 3.14159265358979323846)
@@ -2324,7 +2533,7 @@ static int stop_event_sound(struct audio_hw *audio, int index)
  * refused the request (nothing forked), and -1 on error.
  */
 static int start_cue(struct audio_hw *audio, double first_hz,
-                     double second_hz, unsigned int ms)
+                     double second_hz, unsigned int ms, double amplitude)
 {
     long long now_ms;
     unsigned long since_ms = 0;
@@ -2352,7 +2561,7 @@ static int start_cue(struct audio_hw *audio, double first_hz,
         return -1;
     }
     if (pid == 0) {
-        int result = write_chirp_fd(fd, first_hz, second_hz, ms);
+        int result = write_chirp_fd(fd, first_hz, second_hz, ms, amplitude);
         close(fd);
         _exit(result == 0 ? 0 : 1);
     }
@@ -2692,25 +2901,28 @@ static int handle_request(struct audio_hw *audio, char *message,
     unsigned long id;
     long value;
     int boolean;
-    char data[1024], eq[160];
+    char data[2048], eq[160], mic[512], dif[256];
 
     if (parse_request(message, &id, command, sizeof(command)) < 0)
         return response_error(response, response_size, 0, "malformed request");
     le_log_debug("audiod: cmd=\"%s\" id=%lu", command, id);
 
     if (!strcmp(command, "status")) {
-        refresh_state(audio);
+        refresh_state_mode(audio, 0);
         reap_noise(audio);
         audio->amplifier_on = amplifier_active(audio);
         if (le_eq_json(eq, sizeof(eq), audio->eq_preset[0] ? audio->eq_preset : "flat",
                        audio->eq_halves) < 0)
             return response_error(response, response_size, id, "status unavailable");
+        if (micpga_json(audio, mic, sizeof(mic)) < 0 || dif1_json(audio, dif, sizeof(dif)) < 0)
+            return response_error(response, response_size, id, "microphone gain readback unavailable");
         (void)snprintf(data, sizeof(data),
-                       "{\"volume\":%d,\"microphone_gain\":%d,"
+                       "{%s%s\"volume\":%d,\"microphone_gain\":%d,"
                        "\"notification_volume\":%d,\"muted\":%s,"
                        "\"startup_sound\":%s,\"amplifier_on\":%s,"
                        "\"volume_leveling\":%s,"
                        "\"reply_volume\":%d,\"reply_volume_custom\":%s,"
+                       "\"duck_percent\":%d,\"duck_percent_custom\":%s,"
                        "\"output_available\":%s,"
                        "\"noise_active\":%s,\"noise_colour\":\"%s\","
                        "\"noise_source\":\"%s\",\"noise_bed\":\"%s\","
@@ -2718,7 +2930,7 @@ static int handle_request(struct audio_hw *audio, char *message,
                        "\"noise_level\":%d,\"noise_remaining_seconds\":%ld,"
                        "\"do_not_disturb\":%s,"
                        "\"eq\":%s,\"boost_db\":%d}",
-                       audio->volume, audio->gain,
+                       mic, dif, audio->volume, audio->gain,
                        audio->reply_volume_custom ? audio->reply_volume
                                                   : audio->notification_volume,
                        audio->muted ? "true" : "false",
@@ -2728,6 +2940,9 @@ static int handle_request(struct audio_hw *audio, char *message,
                        audio->reply_volume_custom ? audio->reply_volume
                                                   : audio->volume,
                        audio->reply_volume_custom ? "true" : "false",
+                       audio->duck_percent_custom ? audio->duck_percent
+                                                  : LE_DUCK_ENGINE_DEFAULT,
+                       audio->duck_percent_custom ? "true" : "false",
                        audio->output_available ? "true" : "false",
                        audio->noise_pid > 0 ? "true" : "false",
                        noise_source_name(audio->noise_source),
@@ -2927,6 +3142,29 @@ static int handle_request(struct audio_hw *audio, char *message,
             le_log_info("audiod: reply volume follows the master");
         return response_ok(response, response_size, id, "{}");
     }
+    if (!strcmp(command, "set_duck_percent")) {
+        /* {"percent":0-100} sets the residual media level while ducked;
+         * {"custom":false} returns to the engine's compiled default. */
+        int custom = 1;
+        if (json_bool(message, "custom", &boolean) == 0) {
+            if (boolean)
+                return response_error(response, response_size, id, "custom:true needs a percent");
+            custom = 0;
+            value = audio->duck_percent;
+        } else if (json_long(message, "percent", &value) < 0 || value < 0 || value > 100)
+            return response_error(response, response_size, id, "percent must be 0-100");
+        if (duck_percent_save(custom, (int)value) < 0)
+            return response_error(response, response_size, id, "duck percent could not be saved");
+        if (duck_percent_publish(custom, (int)value) < 0)
+            return response_error(response, response_size, id, "duck percent could not be applied");
+        audio->duck_percent_custom = custom;
+        audio->duck_percent = (int)value;
+        if (custom)
+            le_log_info("audiod: duck percent %d", (int)value);
+        else
+            le_log_info("audiod: duck percent follows the engine default");
+        return response_ok(response, response_size, id, "{}");
+    }
     if (!strcmp(command, "set_tone")) {
         /* {"bass":..,"low_mid":..,"high_mid":..,"treble":..,"preset":"<name>"}:
          * all four bands (-6..6 dB, 0.5 dB steps) are required; the preset is
@@ -3083,7 +3321,7 @@ static int handle_request(struct audio_hw *audio, char *message,
 
     if (!strcmp(command, "cue")) {
         long first = 0, second = 0, ms = LE_CHIRP_MS;
-        int cue, priority = 0;
+        int cue, priority = 0, ring = 0;
 
         if (json_long(message, "first_hz", &first) < 0 ||
             json_long(message, "second_hz", &second) < 0)
@@ -3101,10 +3339,14 @@ static int handle_request(struct audio_hw *audio, char *message,
         /* Alarms set priority and still ring while do-not-disturb is on. */
         if (json_bool(message, "priority", &priority) < 0)
             priority = 0;
+        /* Alarm and timer rings ask for their own, louder level. */
+        if (json_bool(message, "ring", &ring) < 0)
+            ring = 0;
         if (dnd_suppresses(audio, priority))
             return response_ok(response, response_size, id, DND_SUPPRESSED_JSON);
         cue = start_cue(audio, (double)first, (double)second,
-                        (unsigned int)ms);
+                        (unsigned int)ms,
+                        ring ? LE_RING_AMPLITUDE : LE_CHIRP_AMPLITUDE);
         if (cue < 0)
             return response_error(response, response_size, id,
                                   "audio output unavailable");
@@ -3170,7 +3412,7 @@ static int handle_request(struct audio_hw *audio, char *message,
             return response_ok(response, response_size, id,
                                "{\"custom\":true,\"playing\":false}");
         cue = start_cue(audio, LE_CHIRP_LOW_HZ, LE_CHIRP_HIGH_HZ,
-                        LE_CHIRP_MS);
+                        LE_CHIRP_MS, LE_CHIRP_AMPLITUDE);
 
         if (cue < 0)
             return response_error(response, response_size, id,
@@ -3187,8 +3429,8 @@ static int handle_request(struct audio_hw *audio, char *message,
         return response_ok(response, response_size, id, "{\"playing\":true}");
     }
     if (!strcmp(command, "speak")) {
-        char text[512];
-        char escaped_text[1024];
+        char text[1024];
+        char escaped_text[2048];
         char request_id[64] = "";
         struct le_adapter *tts;
         char tts_response[LE_ADAPTER_MSG_MAX];
@@ -3225,7 +3467,7 @@ static int handle_request(struct audio_hw *audio, char *message,
         if (!tts)
             return response_error(response, response_size, id, "tts daemon unavailable");
         {
-            char args[1200];
+            char args[2400];
 
             if (request_id[0])
                 (void)snprintf(
@@ -3416,6 +3658,36 @@ static void reply_volume_reconcile(struct audio_hw *audio, long long now_ms)
         le_log_info("audiod: reply volume re-published");
 }
 
+static void duck_percent_reconcile(struct audio_hw *audio, long long now_ms)
+{
+    char text[8];
+    int fd, current = -1, matches;
+    ssize_t n;
+
+    if (now_ms <= 0 || (audio->last_duck_check_ms != 0 &&
+        now_ms - audio->last_duck_check_ms < VOLUME_GUARD_POLL_MS))
+        return;
+    audio->last_duck_check_ms = now_ms;
+    fd = open(LE_DUCK_PERCENT_RUNTIME_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        n = read(fd, text, sizeof(text) - 1);
+        close(fd);
+        if (n > 0) {
+            text[n] = '\0';
+            if (parse_level_text(text, &current) < 0)
+                current = -2;
+        } else {
+            current = -2;
+        }
+    }
+    matches = audio->duck_percent_custom ? current == audio->duck_percent
+                                         : current == -1;
+    if (matches)
+        return;
+    if (duck_percent_publish(audio->duck_percent_custom, audio->duck_percent) == 0)
+        le_log_info("audiod: duck percent re-published");
+}
+
 /* Keep tone.conf and boost.conf in step with the owner's choice, like
  * reply.volume: a cleared /run or a stray edit is corrected at the poll
  * cadence.  Rewritten only when the bytes differ, so the engine's
@@ -3546,6 +3818,7 @@ int main(int argc, char **argv)
         retry_startup_volume(&audio, monotonic_millis());
         volume_leveling_reconcile(&audio, monotonic_millis());
         reply_volume_reconcile(&audio, monotonic_millis());
+        duck_percent_reconcile(&audio, monotonic_millis());
         owner_eq_reconcile(&audio, monotonic_millis());
 
         pollfds[0].fd = listen_fd;
@@ -3581,16 +3854,15 @@ int main(int argc, char **argv)
          * way. Two mixer reads a second is a cheap price for not being
          * startled.
          */
-        poll_result = poll(pollfds, nfds, VOLUME_GUARD_POLL_MS);
+        poll_result = poll(pollfds, nfds,
+                           reference_guard_wait(&audio, monotonic_millis()));
         if (poll_result < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        if (poll_result == 0) {
-            refresh_state(&audio);
+        if (poll_result == 0)
             continue;
-        }
         if (pollfds[0].revents & POLLIN)
             (void)accept_client(listen_fd, clients);
         for (i = 1; i < (int)nfds; ++i) {

@@ -53,7 +53,7 @@ RADIOD_OPUS_LIBS ?= $(if $(strip $(RADIOD_OPUS_PREFIX)),\
 	$(RADIOD_OPUS_PREFIX)/lib/libopusfile.a $(RADIOD_OPUS_PREFIX)/lib/libopus.a $(RADIOD_OPUS_PREFIX)/lib/libogg.a)
 RADIOD_OPUS_CPPFLAGS = $(if $(strip $(RADIOD_OPUS_PREFIX)),\
 	-DLE_RADIOD_ENABLE_OPUS -I$(RADIOD_OPUS_PREFIX)/include/opus -I$(RADIOD_OPUS_PREFIX)/include)
-BTD_SOURCES = src/adapter/btd.c src/adapter/bt_adv_proxy.c src/adapter/bt_profile.c src/adapter/radio_resample.c src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c src/adapter/bt-sbc/sbc.c src/adapter/bt-sbc/sbc_primitives.c src/adapter/bt-sbc/sbc_primitives_neon.c src/adapter/bt-sbc/sbc_primitives_armv6.c src/adapter/bt-sbc/sbc_primitives_sse.c src/adapter/bt-sbc/sbc_primitives_mmx.c src/adapter/bt-sbc/sbc_primitives_iwmmxt.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c
+BTD_SOURCES = src/adapter/btd.c src/adapter/bt_adv_proxy.c src/adapter/bt_profile.c src/adapter/bt_agt.c src/adapter/bt_gadget.c src/adapter/radio_resample.c src/adapter/bt_mgmt_events.c src/adapter/bt_pairing_events.c src/adapter/bt-sbc/sbc.c src/adapter/bt-sbc/sbc_primitives.c src/adapter/bt-sbc/sbc_primitives_neon.c src/adapter/bt-sbc/sbc_primitives_armv6.c src/adapter/bt-sbc/sbc_primitives_sse.c src/adapter/bt-sbc/sbc_primitives_mmx.c src/adapter/bt-sbc/sbc_primitives_iwmmxt.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c
 AIRPLAYD_SOURCES = src/adapter/airplayd.c src/adapter/mdns_client.c src/adapter/mdns_lease.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c
 TIMERD_SOURCES = src/adapter/timerd.c src/adapter/timer_schedule.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/json.c src/log.c
 TTSD_SOURCES = src/adapter/ttsd.c src/adapter/tts_engine_mock.c src/adapter/adapter_server.c src/log.c
@@ -66,6 +66,7 @@ AGENTD_SOURCES = src/adapter/agentd.c src/adapter/stop_intent.c src/adapter/time
 	src/adapter/voice_pipeline.c src/adapter/voice_stream.c src/adapter/voice_ns.c \
 	src/adapter/voice_whisper.c \
 	src/adapter/voice_history.c \
+	src/adapter/listening_ring.c \
 	src/adapter/voice_listening_led.c \
 	src/adapter/spoken_time.c \
 	src/adapter/adapter_client.c src/adapter/adapter_server.c \
@@ -204,6 +205,7 @@ test-mdns:
 	$(CC) -std=c99 -Wall -Wextra -Werror -Isrc/adapter tests/test_mdns_lease.c src/adapter/mdns_lease.c -o $(BUILD)/test-mdns-lease
 	./$(BUILD)/test-mdns-lease
 	python3 tests/test_mdns_supervisor.py
+	python3 tests/test_mdns_hostname.py
 	python3 tests/test_mdns_client.py
 	python3 tests/test_mdns_wyoming.py
 	python3 tests/test_mdns_esphome.py
@@ -494,6 +496,12 @@ $(BUILD)/libreecho-ttsd-wyoming: src/adapter/ttsd.c \
 	$(CROSS_COMPILE)$(CC) $(CPPFLAGS) $(CSTD) $(WARN) $(CFLAGS) -Isrc \
 		-DLE_TTSD_ENGINE_WYOMING $^ $(LDFLAGS) -lpthread -lm -o $@
 
+$(BUILD)/test-alarm-time-consistency: tests/test_alarm_time_consistency.c \
+	$(filter-out $(BUILD)/main.o $(BUILD)/http_server.o,$(OBJECTS))
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
+		$^ $(LDFLAGS) -lm -lpthread -o $@
+
 $(BUILD)/test-button-settings: tests/test_button_settings.c \
 	$(filter-out $(BUILD)/main.o $(BUILD)/http_server.o,$(OBJECTS))
 	@mkdir -p $(BUILD)
@@ -686,6 +694,12 @@ $(BUILD)/test-backend-linux-timers: tests/test_backend_linux_timers.c \
 		$(WARN) -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
 		-Isrc -Isrc/adapter $^ -o $@
 
+$(BUILD)/test-backend-linux-simulate: tests/test_backend_linux_simulate.c \
+	src/json.c src/log.c src/service_env.c
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) \
+		$(WARN) -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-Isrc -Isrc/adapter $^ -o $@
+
 $(BUILD)/test-gateway-probe: tests/test_gateway_probe.c \
 		src/adapter/gateway_probe.c
 	$(CC) $(CSTD) $(WARN) -Werror -Isrc $^ -o $@
@@ -693,6 +707,36 @@ $(BUILD)/test-gateway-probe: tests/test_gateway_probe.c \
 $(BUILD)/test-bt-mgmt-events: tests/test_bt_mgmt_events.c \
 		src/adapter/bt_mgmt_events.c
 	$(CC) $(CSTD) $(WARN) -Werror -Isrc $^ -o $@
+
+$(BUILD)/test-bt-agt: tests/test_bt_agt.c \
+		src/adapter/bt_agt.c
+	$(CC) $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter $^ -o $@
+
+$(BUILD)/test-bt-gadget: tests/test_bt_gadget.c \
+		src/adapter/bt_gadget.c src/adapter/bt_agt.c
+	$(CC) $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter $^ -o $@
+
+# These two include bt_profile.c, so it is a prerequisite but not an input.
+BT_PROFILE_TEST_DEPS = src/adapter/bt_agt.c src/adapter/bt_gadget.c src/log.c \
+		src/adapter/radio_resample.c \
+		src/adapter/bt-sbc/sbc.c src/adapter/bt-sbc/sbc_primitives.c \
+		src/adapter/bt-sbc/sbc_primitives_neon.c \
+		src/adapter/bt-sbc/sbc_primitives_armv6.c \
+		src/adapter/bt-sbc/sbc_primitives_sse.c \
+		src/adapter/bt-sbc/sbc_primitives_mmx.c \
+		src/adapter/bt-sbc/sbc_primitives_iwmmxt.c
+
+$(BUILD)/test-bt-spp-liveness: tests/test_bt_spp_liveness.c \
+		$(BT_PROFILE_TEST_DEPS) src/adapter/bt_profile.c src/adapter/bt_profile.h
+	$(CC) $(CSTD) -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra \
+		-Isrc -Isrc/adapter $(filter-out src/adapter/bt_profile.c %.h,$^) -lm -o $@
+
+$(BUILD)/test-bt-wall-clock: tests/test_bt_wall_clock.c \
+		$(BT_PROFILE_TEST_DEPS) src/adapter/bt_profile.c src/adapter/bt_profile.h \
+		src/adapter/bt_gadget.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CSTD) -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra \
+		-Isrc -Isrc/adapter $(filter-out src/adapter/bt_profile.c %.h,$^) -lm -o $@
 
 $(BUILD)/test-bt-adv-proxy: tests/test_bt_adv_proxy.c \
 		src/adapter/bt_adv_proxy.c
@@ -965,7 +1009,9 @@ $(BUILD)/tts_engine_sherpa.arm.o: $(TTSD_SHERPA_CXX_SOURCES)
 $(BUILD)/stt_engine_sherpa.arm.o: $(STTD_SHERPA_CXX_SOURCES)
 	$(CROSS_COMPILE)g++ $(SHERPA_CXXFLAGS) -c $< -o $@
 
-$(BUILD)/ttsd.arm.o: src/adapter/ttsd.c
+$(BUILD)/adapter/agentd.o $(BUILD)/adapter/ttsd.o $(BUILD)/test-agentd-clock: src/adapter/tts_boundaries.h
+
+$(BUILD)/ttsd.arm.o: src/adapter/ttsd.c src/adapter/tts_boundaries.h src/adapter/tts_level.h
 	$(CROSS_COMPILE)$(CC) -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-D_POSIX_C_SOURCE=200809L -DLE_TTSD_ENGINE_SHERPA -std=c99 -O2 -Isrc -Isrc/adapter -c $< -o $@
 
@@ -981,9 +1027,23 @@ $(BUILD)/log.arm.o: src/log.c
 	$(CROSS_COMPILE)$(CC) -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Isrc -c $< -o $@
 
+# Only the ARM Piper daemon uses these wrappers. Other ONNX users keep
+# their normal kernels. The fallback targets are the pinned ORT archives.
+PIPER_KERNEL_FLAGS := -O3 -ffp-contract=off -std=gnu11 -march=armv7-a -mtune=cortex-a53 -mfpu=neon-vfpv4 -mfloat-abi=hard -marm
+PIPER_OBJS := $(BUILD)/piper_sgemm.arm.o $(BUILD)/piper_col2im.arm.o
+PIPER_COL2IM := _ZN11onnxruntime4math8Col2imNdIfNS_11CPUMathUtilELi2EEEvPKT_PKxS7_xxS7_S7_S7_S7_iPS3_PT0_
+
+$(BUILD)/piper_sgemm.arm.o: src/adapter/piper/kernel.c src/adapter/piper/sgemm_microkernel.h
+	$(CROSS_COMPILE)$(CC) $(PIPER_KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/piper_col2im.arm.o: src/adapter/piper/portable.c src/adapter/piper/col2im_fast.h
+	$(CROSS_COMPILE)$(CC) $(PIPER_KERNEL_FLAGS) -DVALIDATE -c $< -o $@
+
 $(BUILD)/libreecho-ttsd-sherpa: $(BUILD)/ttsd.arm.o $(BUILD)/tts_engine_sherpa.arm.o \
-		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o
+		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o $(PIPER_OBJS)
 	$(CROSS_COMPILE)g++ $(SHERPA_LDFLAGS) \
+		-Wl,--wrap=MlasSgemmKernelZero -Wl,--wrap=MlasSgemmKernelAdd \
+		-Wl,--wrap=$(PIPER_COL2IM) $(PIPER_OBJS) \
 		$(BUILD)/ttsd.arm.o $(BUILD)/tts_engine_sherpa.arm.o \
 		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o \
 		-L$(FLITE_SRC)/build/arm-linux-gnueabihf/lib \
@@ -1020,6 +1080,7 @@ $(BUILD)/test-voice-ns: tests/test_voice_ns.c src/adapter/voice_ns.c src/adapter
 $(BUILD)/test-voice-pipeline-noise: tests/test_voice_pipeline_noise.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c src/adapter/voice_whisper.c src/adapter/voice_listening_led.c \
+		src/adapter/listening_ring.c \
 		src/adapter/adapter_client.c src/adapter/adapter_server.c \
 		src/json.c src/log.c
 	@mkdir -p $(BUILD)
@@ -1043,6 +1104,7 @@ $(BUILD)/test-sbc-codec: tests/test_sbc_codec.c $(BUILD)/adapter/bt-sbc/sbc.o \
 
 $(BUILD)/test-sdp-wire-format: tests/test_sdp_wire_format.c \
 		$(BUILD)/adapter/bt_profile.o $(BUILD)/adapter/radio_resample.o \
+		$(BUILD)/adapter/bt_agt.o $(BUILD)/adapter/bt_gadget.o \
 		$(BUILD)/log.o \
 		$(BUILD)/adapter/bt-sbc/sbc.o \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives.o \
@@ -1068,6 +1130,7 @@ $(BUILD)/test-bt-a2dp-source: tests/test_bt_a2dp_source.c \
 
 $(BUILD)/test-avdtp-wire-format: tests/test_avdtp_wire_format.c \
 		$(BUILD)/adapter/bt_profile.o $(BUILD)/adapter/radio_resample.o \
+		$(BUILD)/adapter/bt_agt.o $(BUILD)/adapter/bt_gadget.o \
 		$(BUILD)/log.o \
 		$(BUILD)/adapter/bt-sbc/sbc.o \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives.o \
@@ -1081,6 +1144,7 @@ $(BUILD)/test-avdtp-wire-format: tests/test_avdtp_wire_format.c \
 
 $(BUILD)/test-avrcp-wire-format: tests/test_avrcp_wire_format.c \
 		$(BUILD)/adapter/bt_profile.o $(BUILD)/adapter/radio_resample.o \
+		$(BUILD)/adapter/bt_agt.o $(BUILD)/adapter/bt_gadget.o \
 		$(BUILD)/log.o \
 		$(BUILD)/adapter/bt-sbc/sbc.o \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives.o \
@@ -1091,6 +1155,30 @@ $(BUILD)/test-avrcp-wire-format: tests/test_avrcp_wire_format.c \
 		$(BUILD)/adapter/bt-sbc/sbc_primitives_iwmmxt.o
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc $^ -lm -o $@
+
+# Silent synthetic microphone checks. No ALSA, production sockets or models.
+FRONT_END_C = src/adapter/voice_reference.c src/adapter/voice_aec_guard.c \
+		src/adapter/voice_aec.c src/adapter/voice_dsp.c
+FRONT_END_H = $(FRONT_END_C:.c=.h) src/adapter/voice_reference_policy.h \
+		src/adapter/mic_beamformer.h src/adapter/mic_beam_group.h \
+		src/adapter/voice_ns.h src/adapter/mic_array_geometry.h
+$(BUILD)/test-reference-edge: tests/test_voice_reference_edge.c $(FRONT_END_C)
+$(BUILD)/test-beam-group: tests/test_mic_beam_group.c src/adapter/mic_beamformer.c
+$(BUILD)/mic-eval: tests/mic_eval_harness.c $(FRONT_END_C) \
+		src/adapter/mic_beamformer.c src/adapter/voice_ns.c
+$(BUILD)/test-reference-edge $(BUILD)/test-beam-group $(BUILD)/mic-eval: $(FRONT_END_H)
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
+		-Wpedantic -Werror -Isrc -Isrc/adapter -I$(SPEEX_PREFIX)/include \
+		$(filter %.c,$^) $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+
+.PHONY: test-voice-front-end
+test-voice-front-end: $(BUILD)/test-reference-edge $(BUILD)/test-beam-group $(BUILD)/mic-eval
+	@set -eu; umask 077; tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/le-fe.XXXXXX"); \
+		trap 'rm -rf "$$tmp"' EXIT; export TMPDIR="$$tmp"; \
+		$(BUILD)/test-reference-edge; $(BUILD)/test-beam-group; \
+		$(BUILD)/mic-eval --mode synthetic --report-csv "$$tmp/results.csv"; \
+		test "$$(wc -l < "$$tmp/results.csv")" -eq 73
 
 $(BUILD)/test-voice-reference: tests/test_voice_reference.c src/adapter/voice_reference.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
@@ -1103,6 +1191,9 @@ $(BUILD)/test-voice-aec-guard: tests/test_voice_aec_guard.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -Isrc/adapter -I$(SPEEX_PREFIX)/include \
 		$^ $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+
+$(BUILD)/test-agentd-clock: tests/test_agentd_clock.c src/adapter/agentd.c src/adapter/spoken_time.h $(filter-out $(BUILD)/adapter/agentd.o,$(AGENTD_OBJECTS))
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc tests/test_agentd_clock.c $(filter-out $(BUILD)/adapter/agentd.o,$(AGENTD_OBJECTS)) $(LDFLAGS) -lpthread -lm -o $@
 
 $(BUILD)/test-spoken-time: tests/test_spoken_time.c src/adapter/spoken_time.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
@@ -1119,7 +1210,8 @@ $(BUILD)/test-smoke-alarm-detector: tests/test_smoke_alarm_detector.c src/adapte
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter $< src/adapter/smoke_alarm_detector.c -lm -o $@
 
 $(BUILD)/test-wake-led: tests/test_wake_led.c src/adapter/wake_led.c \
-		src/adapter/adapter_client.c src/log.c
+		src/adapter/listening_ring.c src/adapter/adapter_client.c \
+		src/json.c src/log.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc $^ -o $@
 
@@ -1199,26 +1291,26 @@ $(BUILD)/test-voice-pipeline: tests/test_voice_pipeline.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c \
 		src/adapter/voice_whisper.c \
-		src/adapter/voice_listening_led.c src/adapter/adapter_client.c \
+		src/adapter/voice_listening_led.c src/adapter/listening_ring.c \
+		src/adapter/adapter_client.c \
 		src/json.c $(BUILD)/libreecho-sttd $(BUILD)/mock-voice-source
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc tests/test_voice_pipeline.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c \
 		src/adapter/voice_whisper.c \
-		src/adapter/voice_listening_led.c src/adapter/adapter_client.c \
+		src/adapter/voice_listening_led.c src/adapter/listening_ring.c \
+		src/adapter/adapter_client.c \
 		src/json.c src/log.c -lpthread -lm -o $@
 
 $(BUILD)/test-voice-pipeline-stop-window: tests/test_voice_pipeline_stop_window.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c src/adapter/voice_whisper.c \
-		src/adapter/voice_listening_led.c src/adapter/adapter_client.c \
 		src/adapter/adapter_server.c src/json.c $(BUILD)/libreecho-sttd
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc tests/test_voice_pipeline_stop_window.c \
 		src/adapter/voice_pipeline.c src/adapter/voice_stream.c \
 		src/adapter/voice_ns.c src/adapter/voice_whisper.c \
-		src/adapter/voice_listening_led.c src/adapter/adapter_client.c \
 		src/adapter/adapter_server.c src/json.c src/log.c -lpthread -lm -o $@
 
 $(BUILD)/test-voice-whisper: tests/test_voice_whisper.c \
@@ -1227,6 +1319,20 @@ $(BUILD)/test-voice-whisper: tests/test_voice_whisper.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc tests/test_voice_whisper.c \
 		src/adapter/voice_whisper.c -o $@
+
+$(BUILD)/test-config-import-linux: tests/test_config_import_linux.c \
+	src/api.c src/backend.c src/backend_mock.c src/backend_linux.c src/event_bus.c \
+	src/auth.c src/log.c src/json.c src/config_store.c src/factory_reset.c \
+	src/adapter/adapter_client.c src/adapter/wyoming_client.c src/service_env.c \
+	src/adapter/timer_schedule.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
+		-Wpedantic -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-Isrc -Isrc/adapter $< src/backend.c src/backend_mock.c src/backend_linux.c \
+		src/event_bus.c src/auth.c src/log.c src/json.c src/config_store.c \
+		src/factory_reset.c src/adapter/adapter_client.c \
+		src/adapter/wyoming_client.c src/service_env.c \
+		src/adapter/timer_schedule.c -o $@
 
 $(BUILD)/test-voice-pipeline-restart: tests/test_voice_pipeline_restart.c \
 	src/api.c src/wake_model.c src/wake_model_store.c src/backend.c src/json.c src/config_store.c src/adapter/wyoming_client.c src/service_env.c src/adapter/timer_schedule.c src/adapter/voice_clip_store.c
@@ -1261,11 +1367,16 @@ test-voice-listening-feedback: $(BUILD)/test-voice-listening-feedback $(BUILD)/l
 	./$(BUILD)/test-voice-listening-feedback
 	python3 tests/test_voice_listening_callers.py
 
+$(BUILD)/test-listening-ring: tests/test_listening_ring.c \
+		src/adapter/listening_ring.c src/json.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc $^ -o $@
+
 $(BUILD)/libreecho-waked: src/adapter/waked.c src/adapter/voice_aec.c \
 		src/adapter/voice_aec_guard.c src/adapter/voice_reference.c src/adapter/voice_dsp.c \
 		src/adapter/voice_stream.c src/adapter/clap_detector.c src/adapter/wake_arbiter.c \
 		src/adapter/smoke_alarm_detector.c \
-		src/adapter/wake_led.c src/adapter/adapter_client.c \
+		src/adapter/wake_led.c src/adapter/listening_ring.c src/adapter/adapter_client.c \
 		src/adapter/adapter_server.c src/log.c src/json.c src/wake_model.c src/peer_auth.c src/adapter/voice_clip_store.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -I$(SPEEX_PREFIX)/include \
@@ -1275,7 +1386,7 @@ $(BUILD)/libreecho-waked-arm32: src/adapter/waked.c src/adapter/voice_aec.c \
 		src/adapter/voice_aec_guard.c src/adapter/voice_reference.c src/adapter/voice_dsp.c \
 		src/adapter/voice_stream.c src/adapter/clap_detector.c src/adapter/wake_arbiter.c \
 		src/adapter/smoke_alarm_detector.c \
-		src/adapter/wake_led.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c src/json.c src/wake_model.c src/peer_auth.c src/adapter/voice_clip_store.c
+		src/adapter/wake_led.c src/adapter/listening_ring.c src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c src/json.c src/wake_model.c src/peer_auth.c src/adapter/voice_clip_store.c
 	$(CROSS_COMPILE)$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O3 \
 		-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-ffunction-sections -fdata-sections -Wall -Wextra \
@@ -1336,9 +1447,13 @@ $(BUILD)/voice_aec_guard.wake.arm.o: src/adapter/voice_aec_guard.h \
 $(BUILD)/clap_detector.wake.arm.o: src/adapter/clap_detector.h
 $(BUILD)/smoke_alarm_detector.wake.arm.o: src/adapter/smoke_alarm_detector.h
 $(BUILD)/voice_reference.wake.arm.o: src/adapter/voice_reference.h
+$(BUILD)/voice_reference.wake.arm.o $(BUILD)/voice_aec_guard.wake.arm.o \
+		$(BUILD)/waked.wake.arm.o: src/adapter/voice_reference_policy.h
 $(BUILD)/voice_dsp.wake.arm.o: src/adapter/voice_dsp.h
 $(BUILD)/wake_worker.wake.arm.o: src/adapter/wake_worker.h \
 	src/adapter/wake_engine.h
+$(BUILD)/wake_led.wake.arm.o: src/adapter/wake_led.h \
+	src/adapter/listening_ring.h
 $(BUILD)/wake_engine_onnx.arm.o: src/adapter/wake_engine.h
 
 $(BUILD)/log.wake.arm.o: src/log.c
@@ -1385,6 +1500,7 @@ WAKE_DAEMON_ARM_OBJECTS = $(BUILD)/waked.wake.arm.o \
 	$(BUILD)/wake_arbiter.wake.arm.o \
 	$(BUILD)/peer_auth.wake.arm.o \
 	$(BUILD)/voice_clip_store.wake.arm.o \
+	$(BUILD)/listening_ring.wake.arm.o \
 	$(BUILD)/adapter_client.wake.arm.o \
 	$(BUILD)/adapter_server.wake.arm.o \
 	$(BUILD)/log.wake.arm.o \
@@ -1493,7 +1609,7 @@ clean:
 		$(BUILD)/test-voice-aec-guard \
 		$(BUILD)/test-voice-ns $(BUILD)/test-voice-pipeline-noise \
 		$(BUILD)/test-network-health $(BUILD)/test-gateway-probe \
-		$(BUILD)/test-button-settings $(BUILD)/test-buttond-privacy \
+		$(BUILD)/test-button-settings $(BUILD)/test-alarm-time-consistency $(BUILD)/test-buttond-privacy \
 		$(BUILD)/test-buttond-events $(BUILD)/test-buttond-actions \
 		$(BUILD)/test-buttond-timing \
 		$(BUILD)/test-action-sample \
@@ -1501,7 +1617,7 @@ clean:
 		$(BUILD)/test-networkd-health $(BUILD)/test-networkd-ap-scan \
 		$(BUILD)/test-backend-linux-wifi-emission \
 		$(BUILD)/test_network_recovery $(BUILD)/test-networkd-recovery \
-		$(BUILD)/test-backend-linux-timers $(BUILD)/test-factory-reset \
+		$(BUILD)/test-backend-linux-timers $(BUILD)/test-backend-linux-simulate $(BUILD)/test-factory-reset \
 		$(BUILD)/test-update-identity \
 		$(BUILD)/test-thermal-zone-selection \
 		$(BUILD)/test-light-sensor \
@@ -1528,6 +1644,7 @@ clean:
 		$(BUILD)/test-voice-listening-feedback \
 		$(BUILD)/test-voice-pipeline-restart \
 		$(BUILD)/test-voice-whisper \
+		$(BUILD)/test-config-import-linux \
 		$(BUILD)/test-service-env-isolation \
 		$(BUILD)/test-service-cancel-linux \
 		$(BUILD)/test-voice-pipeline-env-isolation \

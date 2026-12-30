@@ -715,6 +715,7 @@ static int configure_capture_path(const struct micd_config *config)
         {"SpiTimeStamps", "0", NULL}
     };
     size_t i;
+    unsigned int fallback_mask = 0;
 
     for (i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
         if (apply_mixer_setting(config->mixer_bin, &settings[i]) < 0) {
@@ -752,9 +753,13 @@ static int configure_capture_path(const struct micd_config *config)
                              micpga_controls[i]);
                 return -1;
             }
+            fallback_mask |= 1U << i;
         }
     }
-    le_log_info("micd: capture PGA set to %s", micpga);
+    /* Successful mixer commands do not constitute independent ADC readback. */
+    le_log_info("micd: capture PGA requested_raw=%s fallback_mask=0x%x "
+                "fallback_raw=%d; actual hardware gain unverified",
+                micpga, fallback_mask, MICPGA_DEFAULT_VOLUME);
     return 0;
 }
 
@@ -978,6 +983,12 @@ static int relay_capture_mono(int client_fd, unsigned long id,
             ;
         return -1;
     }
+    {
+        const char *beam_group = getenv("LE_MIC_EXPERIMENTAL_BEAM_GROUP");
+
+        if (beam_group && strcmp(beam_group, "1") == 0)
+            le_beamformer_set_experimental_group_select(&beamformer, 1);
+    }
     le_voice_highpass_init(&highpass);
     mix_mask = beam_mic_mask();
 
@@ -1186,9 +1197,21 @@ int main(int argc, char **argv)
 
         if (child_changed || stream_worker > 0) {
             int child_status;
-            pid_t result = waitpid(stream_worker, &child_status, WNOHANG);
+            pid_t result = 0;
+
             child_changed = 0;
-            if (result == stream_worker) {
+            /*
+             * -1 means "any child" to waitpid and "no worker" here, so the
+             * old unconditional call waited on whatever else had exited:
+             * configuring the capture path forks and reaps tinymix, and a
+             * SIGCHLD from one of those made waitpid return -1 (ECHILD),
+             * which compared equal to the sentinel and logged a false
+             * "raw microphone stream stopped" at every boot.  Ask only
+             * about a worker that actually exists.
+             */
+            if (stream_worker > 0)
+                result = waitpid(stream_worker, &child_status, WNOHANG);
+            if (stream_worker > 0 && result == stream_worker) {
                 /* A worker that died mid-write must not leave stale beams. */
                 if (beam_view) {
                     beam_view->running = 0;

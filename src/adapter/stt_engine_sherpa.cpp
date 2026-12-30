@@ -3,6 +3,7 @@
 #include "sherpa-onnx/c-api/c-api.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <vector>
@@ -15,6 +16,8 @@ struct stt_stream {
     stt_engine *engine;
     const SherpaOnnxOnlineStream *stream;
     bool finished;
+    bool digital_start;
+    size_t leading_zeros;
 };
 
 extern "C" struct stt_engine *stt_engine_init(
@@ -85,6 +88,9 @@ extern "C" struct stt_stream *stt_engine_stream_create(
     stream->stream =
         SherpaOnnxCreateOnlineStream(engine->recognizer);
     stream->finished = false;
+    const char *start = std::getenv("LE_STT_EXPERIMENTAL_DIGITAL_START");
+    stream->digital_start = start && std::strcmp(start, "1") == 0;
+    stream->leading_zeros = 0;
     if (!stream->stream) {
         delete stream;
         return nullptr;
@@ -124,6 +130,32 @@ extern "C" int stt_engine_stream_accept(
 
     if (!stream || stream->finished || !samples)
         return -1;
+    // Exact digital padding only. Never threshold a quiet voice, trim a
+    // pause inside a command, or look back before detection. Rule 1 can
+    // fire without text on a long blank prefix. Start the first real sample
+    // with fresh model state, even when it is halfway through a socket read.
+    // sttd still enforces its real-input cap, including the entire prefix.
+    if (stream->digital_start) {
+        constexpr size_t idle = 16000 * 3 / 2; // Rule 1: 1.5 s
+        size_t zeros = 0;
+        while (zeros < count && samples[zeros] == 0)
+            ++zeros;
+        const size_t left = idle - stream->leading_zeros;
+        stream->leading_zeros += zeros < left ? zeros : left;
+        if (zeros < count) {
+            stream->digital_start = false;
+            if (stream->leading_zeros == idle) {
+                const auto *fresh = SherpaOnnxCreateOnlineStream(
+                    stream->engine->recognizer);
+                if (fresh) {
+                    SherpaOnnxDestroyOnlineStream(stream->stream);
+                    stream->stream = fresh;
+                    samples += zeros;
+                    count -= zeros;
+                }
+            }
+        }
+    }
     try {
         converted.resize(count);
     } catch (...) {

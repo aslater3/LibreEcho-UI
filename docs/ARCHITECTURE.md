@@ -118,8 +118,31 @@ waked post-AEC PCM
 ```
 
 `agentd` consumes indexed 16 kHz PCM continuously after wake detection, so STT
-does not wait for a second recording process to start. It sends only the final
-transcript to the configured response provider. Response deltas are spoken at
+does not wait for a second recording process to start. Native clock/date and
+timer intents are handled before model authentication for both typed requests
+and voice transcripts. Unhandled final transcripts go to the configured response
+provider. Clock replies use the configured POSIX timezone (including DST), the
+assistant's 12/24-hour preference and existing English date/time formatting;
+a clock earlier than the timer subsystem's valid-clock threshold is reported
+as unset rather than guessed. Matching is conservative: foreign-zone,
+negated, future-date and compound requests fall through unchanged. Voice clock
+answers use the same bounded private history and TTS-failure accounting as
+native timer replies. The experimental local assistant setting
+`LE_AGENT_TTS_NATURAL=1` waits for sentence punctuation, newlines or a long
+clause boundary rather than cutting a phrase at a word count. Aggregate mode
+takes precedence. A span beyond the existing segment limit fails explicitly.
+Service startup enables native `LE_TTS_LOOKAHEAD=1` by default: one in-process
+synthesis engine prepares speech while a bounded PCM writer plays it. Set
+`LE_TTS_LOOKAHEAD=0` for serial playback. Wyoming, forked and non-streaming
+paths do not use lookahead. Native lookahead normalises each phrase by default.
+Set `LE_TTS_NORMALIZE=0` to disable phrase gain without disabling lookahead.
+This does not change media levelling. Direct daemon launches still need explicit lookahead.
+To measure
+rather than trim generated quiet, set `LE_TTS_QUIET_STATS=1` on that daemon.
+The log contains edge durations at a 5 ms resolution, not transcripts or audio.
+Keep these separate from FIFO starvation and listener-measured pauses.
+
+By default, response deltas are spoken at
 the first natural break after 32 characters, or the next word boundary after
 48 characters, which bounds text buffering for the three-second first-audio
 target.
@@ -233,6 +256,14 @@ balance, and positive spectral flux. Mood selects the colour family and motion
 rate; it is deliberately not presented as genre recognition. Tests and
 owner-scoped notification patterns take priority. Non-per-pixel backends
 receive a uniform aggregate colour.
+
+Voice state indicators use transient, owner-scoped `pattern` requests rather
+than `animate`, so they never overwrite the saved idle colour. A pattern's
+optional `profile` selects the saved theme brightness. With the explicit
+boolean `profile_colour: true`, it also selects that theme's RGB (a valid
+profile is required). ESPHome listening/thinking/error indicators opt in;
+fixed-colour wake cues and the Home Assistant RGB light do not. Omitting the
+flag or passing `false` retains the caller's RGB for backward compatibility.
 
 ### 4. Central Log Daemon (`libreecho-logd`)
 

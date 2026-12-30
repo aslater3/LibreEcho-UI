@@ -1,4 +1,6 @@
 /* Exercise real bond writes and event/status handling without hardware. */
+#define WMT_DEVICE "."
+#define BT_READY_PATH "bt-ready"
 #define DEVICE_DB "bluetooth.devices"
 #define KEY_DB "bluetooth.keys"
 #define le_adapter_connect test_adapter_connect
@@ -72,6 +74,19 @@ int le_profile_registered_sdp(const struct le_profiles *p) { (void)p; return 0; 
 int le_profile_registered_a2dp_sink(const struct le_profiles *p) { (void)p; return 0; }
 int le_profile_registered_avrcp(const struct le_profiles *p) { (void)p; return 0; }
 int le_profile_stream_active(const struct le_profiles *p) { (void)p; return 0; }
+/* Echo Wall Clock (SPP) entry points: hosting stays off in these tests. */
+int le_profile_registered_spp(const struct le_profiles *p) { (void)p; return 0; }
+int le_profile_spp_enable(struct le_profiles *p, struct le_gadget *gadget)
+{ (void)p; (void)gadget; return 0; }
+int le_profile_spp_enabled(const struct le_profiles *p) { (void)p; return 0; }
+int le_profile_spp_connect(struct le_profiles *p, const uint8_t *address, int type)
+{ (void)p; (void)address; (void)type; return -1; }
+int le_profile_spp_session_open(const struct le_profiles *p) { (void)p; return 0; }
+int le_profile_spp_connected(const struct le_profiles *p) { (void)p; return 0; }
+void le_profile_spp_tick(struct le_profiles *p, time_t now) { (void)p; (void)now; }
+int le_profile_spp_resync(struct le_profiles *p) { (void)p; return -1; }
+void le_profile_spp_sync_alerts(struct le_profiles *p, const char *timers_json)
+{ (void)p; (void)timers_json; }
 void le_profile_set_volume_handler(struct le_profiles *p,
                                    int (*set)(void *context, int percent),
                                    void *context)
@@ -145,6 +160,49 @@ static int test_event(uint16_t event, int failures, int rename_failure)
     return 0;
 }
 
+static int test_restore_retry(void)
+{
+    struct bt_context context = {0};
+    int pair[2];
+    char response[LE_ADAPTER_MSG_MAX];
+    unsigned attempt;
+
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+    context.mgmt_fd = pair[0];
+    context.enabled = 1;
+    context.current_settings = context.supported_settings =
+        MGMT_SETTING_LINK_SECURITY | MGMT_SETTING_SSP;
+    context.link_key_count = 1;
+    set_controller_ready(1); /* stale marker from previous daemon */
+    for (attempt = 0; attempt < 3; ++attempt) {
+        char message[] = "{\"v\":1,\"id\":1,\"cmd\":\"set_enabled\",\"args\":{\"enabled\":true}}";
+        uint8_t done[9] = {MGMT_EV_CMD_COMPLETE, 0, 0, 0, 3, 0, 0, 0, 0};
+        uint8_t packet[128];
+        write_le16(done + 6, MGMT_OP_SET_IO_CAPABILITY);
+        CHECK(write(pair[1], done, sizeof(done)) == sizeof(done));
+        write_le16(done + 6, MGMT_OP_LOAD_LINK_KEYS);
+        done[8] = attempt ? 0 : 3;
+        if (attempt != 1) /* no completion: exercise timeout */
+            CHECK(write(pair[1], done, sizeof(done)) == sizeof(done));
+        CHECK(handle_request(&context, message, response, sizeof(response)) > 0);
+        CHECK(strstr(response, attempt == 2 ? "\"ok\":true" : "\"ok\":false"));
+        CHECK(context.capability_ready == (attempt == 2));
+        CHECK((context.last_error[0] == 0) == (attempt == 2));
+        CHECK((access(BT_READY_PATH, F_OK) == 0) == (attempt == 2));
+        CHECK(context.link_key_count == 1);
+        CHECK(recv(pair[1], packet, sizeof(packet), MSG_DONTWAIT) == 7);
+        CHECK(read_le16(packet) == MGMT_OP_SET_IO_CAPABILITY);
+        CHECK(recv(pair[1], packet, sizeof(packet), MSG_DONTWAIT) ==
+              9 + sizeof(struct mgmt_link_key_wire));
+        CHECK(read_le16(packet) == MGMT_OP_LOAD_LINK_KEYS);
+        CHECK(read_le16(packet + 7) == 1);
+    }
+    close(pair[0]);
+    close(pair[1]);
+    unlink(BT_READY_PATH);
+    return 0;
+}
+
 int main(void)
 {
     const char *tmp = getenv("TMPDIR");
@@ -158,6 +216,7 @@ int main(void)
         CHECK(snprintf(directory, sizeof(directory), "%s/%s/bt-bond-XXXXXX", cwd, tmp) < (int)sizeof(directory));
     CHECK(mkdtemp(directory) != NULL);
     CHECK(chdir(directory) == 0);
+    CHECK(test_restore_retry() == 0);
     for (rename_failure = 0; rename_failure <= 1 && !result; ++rename_failure)
         for (failures = 1; failures <= 3 && !result; ++failures)
             result = test_event(MGMT_EV_NEW_LINK_KEY, failures, rename_failure) ||

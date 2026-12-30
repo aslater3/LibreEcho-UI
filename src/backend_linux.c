@@ -1058,6 +1058,17 @@ static int device(struct le_backend *b, struct le_device_info *o)
 
     (void)b;
     memset(o, 0, sizeof(*o));
+    /* Both boards can report just MT8163 in the device tree. Use the
+       image's target_id for display only; unknown images stay generic. */
+    {
+        char target[64];
+        if (read_line("/etc/libreecho/target", target, sizeof(target)) == 0) {
+            if (!strcmp(target, "target_id=radar_puffin"))
+                copy_string(o->product, sizeof(o->product), "radar");
+            else if (!strcmp(target, "target_id=biscuit"))
+                copy_string(o->product, sizeof(o->product), "biscuit");
+        }
+    }
     read_hostname(o->hostname, sizeof(o->hostname));
     copy_string(o->name, sizeof(o->name), "LibreEcho");
     read_hardware_identity(o->model, sizeof(o->model),
@@ -1315,6 +1326,46 @@ static void read_owner_eq(const char *response, struct le_audio_state *o)
     snprintf(o->eq_preset, sizeof(o->eq_preset), "%s", canonical);
 }
 
+/* Reuse native bounded JSON spans: no prefix integers, duplicate keys,
+ * nested impostors, truncated objects or malformed advertised availability. */
+static int read_gain_observation(const char *response, const char *prefix, int maximum, int *availability, int output[8])
+{
+    struct json_member members[128];
+    size_t count, i;
+    int advertised = 0, available = 0, seen = 0, raw[8] = {0};
+    *availability = 0;
+    if (json_object_members(response, strlen(response), members, 128, &count) < 0) return LE_IO;
+    for (i = 0; i < count; ++i) {
+        char key[96];
+        int channel, value;
+        char available_key[40]; size_t prefix_len = strlen(prefix);
+        snprintf(available_key, sizeof(available_key), "%s_available", prefix);
+        if (json_string_span(members[i].name - 1, members[i].name_len + 2, key, sizeof(key)) < 0) return LE_IO;
+        if (!strcmp(key, available_key)) {
+            if (advertised++ || json_bool_span(members[i].value, members[i].value_len, &available) < 0) return LE_IO;
+        } else if (!strncmp(key, prefix, prefix_len) && key[prefix_len] == '_' && key[prefix_len+1] >= '0' && key[prefix_len+1] <= '7' && !key[prefix_len+2]) {
+            channel = key[prefix_len+1] - '0';
+            /* The pinned int_span accepts decimal/exponent prefixes; raw ADC
+             * observations require a JSON integer, so exclude those forms. */
+            if ((seen & (1 << channel)) || memchr(members[i].value, '.', members[i].value_len) ||
+                memchr(members[i].value, 'e', members[i].value_len) || memchr(members[i].value, 'E', members[i].value_len) ||
+                json_int_span(members[i].value, members[i].value_len, &value) < 0 || value < 0 || value > maximum) return LE_IO;
+            seen |= 1 << channel; raw[channel] = value;
+        }
+    }
+    /* Omission supports older native daemons; advertised true requires all8. */
+    if (available) {
+        if (seen != 255) return LE_IO;
+        memcpy(output, raw, sizeof(raw)); *availability = 1;
+    }
+    return LE_OK;
+}
+
+static int read_micpga(const char *response, struct le_audio_state *o)
+{ return read_gain_observation(response, "micpga", 80, &o->micpga_available, o->micpga_raw); }
+static int read_dif1(const char *response, struct le_audio_state *o)
+{ return read_gain_observation(response, "dif1", 1, &o->dif1_available, o->dif1_raw); }
+
 static int audio(struct le_backend *b, struct le_audio_state *o)
 {
     char response[LE_ADAPTER_MSG_MAX];
@@ -1327,6 +1378,7 @@ static int audio(struct le_backend *b, struct le_audio_state *o)
     memset(o, 0, sizeof(*o));
     if (json_get_int(response, "volume", &v) > 0) { o->volume = v; found = 1; }
     if (json_get_int(response, "microphone_gain", &v) > 0) { o->microphone_gain = v; found = 1; }
+    if (read_micpga(response, o) != LE_OK || read_dif1(response, o) != LE_OK) return LE_IO;
     if (json_get_int(response, "notification_volume", &v) > 0) { o->notification_volume = v; found = 1; }
     if (json_get_bool(response, "muted", &v) > 0) { o->muted = v; found = 1; }
     /* Older audiod builds do not report it; leveling is then off (default). */
@@ -1336,6 +1388,15 @@ static int audio(struct le_backend *b, struct le_audio_state *o)
     if (json_get_bool(response, "reply_volume_custom", &v) > 0 && v &&
         json_get_int(response, "reply_volume", &v) > 0 && v >= 0 && v <= 100) {
         o->reply_volume = v; o->reply_volume_custom = 1;
+    }
+    /* Older audiod builds have no duck level; the engine's default applies. */
+    o->duck_percent = 25; o->duck_percent_custom = 0;
+    if (json_get_bool(response, "duck_percent_custom", &v) > 0 && v &&
+        json_get_int(response, "duck_percent", &v) > 0 && v >= 0 && v <= 100) {
+        o->duck_percent = v; o->duck_percent_custom = 1;
+    } else if (json_get_int(response, "duck_percent", &v) > 0 &&
+               v >= 0 && v <= 100) {
+        o->duck_percent = v;
     }
     read_owner_eq(response, o);
     if (json_get_bool(response, "volume_leveling", &v) > 0) o->volume_leveling = v;
@@ -1430,6 +1491,16 @@ static int reply_volume(struct le_backend *b, int custom, int value)
     if (custom) snprintf(args, sizeof(args), "{\"volume\":%d}", value);
     else snprintf(args, sizeof(args), "{\"custom\":false}");
     return adapter_json_command(LE_ADAPTER_AUDIO_SOCK, "set_reply_volume", args);
+}
+
+static int duck_percent(struct le_backend *b, int custom, int value)
+{
+    char args[32];
+    (void)b;
+    if (custom && (value < 0 || value > 100)) return LE_INVALID;
+    if (custom) snprintf(args, sizeof(args), "{\"percent\":%d}", value);
+    else snprintf(args, sizeof(args), "{\"custom\":false}");
+    return adapter_json_command(LE_ADAPTER_AUDIO_SOCK, "set_duck_percent", args);
 }
 
 /* The live mixing mode is micd's; an unreachable micd reports the default. */
@@ -1628,6 +1699,10 @@ static int led(struct le_backend *b, struct le_led_state *o)
     if (json_get_bool(response, "visualizer_enabled",
                       &o->visualizer_enabled) <= 0)
         o->visualizer_enabled = 1;
+    /* Off unless ledd says it is on: an older ledd has no direction ring. */
+    if (json_get_bool(response, "listening_direction",
+                      &o->listening_direction) <= 0)
+        o->listening_direction = 0;
     (void)json_get_string(response, "pattern", o->pattern, sizeof(o->pattern));
     (void)json_get_string(response, "visualizer_owner",
                           o->visualizer_owner, sizeof(o->visualizer_owner));
@@ -1681,6 +1756,8 @@ static int led(struct le_backend *b, struct le_led_state *o)
             o->idle_mode = 1;
         else if (!strcmp(object, "always"))
             o->idle_mode = 2;
+        else if (!strcmp(object, "aurora"))
+            o->idle_mode = 3;
         else
             o->idle_mode = 0;
     }
@@ -1761,6 +1838,18 @@ static int visualizer_enabled(struct le_backend *b, int enabled)
              enabled ? "true" : "false");
     return adapter_json_command(LE_ADAPTER_LED_SOCK,
                                 "set_visualizer_enabled", args);
+}
+
+static int led_listening_direction(struct le_backend *b, int enabled)
+{
+    char args[64];
+    (void)b;
+    if (enabled != 0 && enabled != 1)
+        return LE_INVALID;
+    snprintf(args, sizeof(args), "{\"enabled\":%s}",
+             enabled ? "true" : "false");
+    return adapter_json_command(LE_ADAPTER_LED_SOCK,
+                                "set_listening_direction", args);
 }
 
 static int boot_led(struct le_backend *b, const struct le_led_profile *profile)
@@ -1983,7 +2072,40 @@ static int wake_set(struct le_backend *b, const char *word)
  * plays it into the pipeline in place of the microphones without interrupting
  * the stream, so wake, STT and the assistant see it exactly as if it had been
  * spoken in the room.
+ *
+ * Only an image that ships the mux can do this: micd falls back to the plain
+ * codec capture when the mux is absent (init/libreecho-micd.init), and nothing
+ * would ever pick the phrase up (LibreEcho#411, UI#514).
  */
+#ifndef LE_MIC_INJECT_DIR
+#define LE_MIC_INJECT_DIR "/run/libreecho/mic-inject"
+#endif
+#ifndef LE_CAPTURE_MUX_PATH
+#define LE_CAPTURE_MUX_PATH "/usr/local/sbin/libreecho-capture-mux"
+#endif
+/* The mux takes a pending phrase between capture periods (tens of ms), so a
+ * pending.raw older than this was never going to be played. active.raw is
+ * removed when playback ends; one older than the longest phrase means the mux
+ * died mid-phrase. */
+#define LE_MIC_INJECT_PENDING_STALE_S 10
+#define LE_MIC_INJECT_ACTIVE_STALE_S 120
+
+/* 1 when path exists and is younger than max_age_s; a stale one is removed so
+ * it cannot block every later phrase. */
+static int mic_inject_busy(const char *path, time_t max_age_s)
+{
+    struct stat st;
+    time_t now = time(NULL);
+
+    if (lstat(path, &st) != 0)
+        return 0;
+    if (now >= st.st_mtime && now - st.st_mtime > max_age_s) {
+        (void)unlink(path);
+        return 0;
+    }
+    return 1;
+}
+
 static int simulate_audio(struct le_backend *b, const char *text)
 {
     char args[1024], escaped[768];
@@ -1993,8 +2115,10 @@ static int simulate_audio(struct le_backend *b, const char *text)
         return LE_INVALID;
     if (strlen(text) >= sizeof(escaped) / 2)
         return LE_INVALID;
+    if (access(LE_CAPTURE_MUX_PATH, X_OK) != 0)
+        return LE_NOT_SUPPORTED;
     json_escape(escaped, sizeof(escaped), text);
-    if (mkdir("/run/libreecho/mic-inject", 0755) < 0 && errno != EEXIST)
+    if (mkdir(LE_MIC_INJECT_DIR, 0755) < 0 && errno != EEXIST)
         return LE_IO;
     /*
      * One slot, so refuse rather than overwrite. pending.raw is audio the mux
@@ -2003,12 +2127,14 @@ static int simulate_audio(struct le_backend *b, const char *text)
      * caller -- watching for a wake that never comes for the phrase it
      * thinks it sent -- reads that as the phrase having failed.
      */
-    if (!access("/run/libreecho/mic-inject/pending.raw", F_OK) ||
-        !access("/run/libreecho/mic-inject/active.raw", F_OK))
+    if (mic_inject_busy(LE_MIC_INJECT_DIR "/pending.raw",
+                        LE_MIC_INJECT_PENDING_STALE_S) ||
+        mic_inject_busy(LE_MIC_INJECT_DIR "/active.raw",
+                        LE_MIC_INJECT_ACTIVE_STALE_S))
         return LE_BUSY;
     snprintf(args, sizeof(args),
              "{\"text\":\"%s\",\"path\":\"%s\"}",
-             escaped, "/run/libreecho/mic-inject/pending.raw");
+             escaped, LE_MIC_INJECT_DIR "/pending.raw");
     return adapter_json_command(LE_ADAPTER_TTS_SOCK, "render", args);
 }
 
@@ -2215,6 +2341,8 @@ static int bluetooth(struct le_backend *b, struct le_bluetooth_state *o)
     (void)json_get_bool(response, "rfcomm", &o->profile_rfcomm);
     (void)json_get_bool(response, "bnep", &o->profile_bnep);
     (void)json_get_bool(response, "hidp", &o->profile_hidp);
+    (void)json_get_bool(response, "wall_clock_enabled", &o->wall_clock_enabled);
+    (void)json_get_bool(response, "wall_clock_connected", &o->wall_clock_connected);
     bluetooth_parse_devices(response, "\"discovered\"", o->discovered,
                             &o->discovered_count);
     bluetooth_parse_devices(response, "\"known_devices\"", o->known,
@@ -2359,6 +2487,17 @@ static int bluetooth_discoverable(struct le_backend *b, int enabled)
 static int bluetooth_connectable(struct le_backend *b, int enabled)
 {
     return bluetooth_controller_setting(b, "set_connectable", enabled);
+}
+
+static int bluetooth_clock_resync(struct le_backend *b)
+{
+    (void)b;
+    return adapter_json_command(LE_ADAPTER_BLUETOOTH_SOCK, "clock_resync", NULL);
+}
+
+static int bluetooth_wall_clock(struct le_backend *b, int enabled)
+{
+    return bluetooth_controller_setting(b, "set_wall_clock", enabled);
 }
 
 static int bluetooth_pairing_mode(struct le_backend *b, int enabled)
@@ -3430,7 +3569,7 @@ static int led_idle_mode(struct le_backend *b, const char *mode, int auto_off)
 
     (void)b;
     if (!mode || (strcmp(mode, "off") && strcmp(mode, "indicator") &&
-                  strcmp(mode, "always")))
+                  strcmp(mode, "always") && strcmp(mode, "aurora")))
         return LE_INVALID;
     if (auto_off != -1 && auto_off != 0 && auto_off != 5 && auto_off != 10 &&
         auto_off != 30 && auto_off != 60)
@@ -3578,6 +3717,7 @@ static const struct le_backend_ops ops = {
     bluetooth, bluetooth_set, bluetooth_scan, bluetooth_pair,
     bluetooth_unpair, bluetooth_disconnect, bluetooth_pairing_response,
     bluetooth_discoverable, bluetooth_connectable, bluetooth_pairing_mode,
+    bluetooth_clock_resync, bluetooth_wall_clock,
     airplay, airplay_set, playback,
     linux_reboot, linux_shutdown, factory_reset, tick, control,
     spotify, spotify_set,
@@ -3596,7 +3736,9 @@ static const struct le_backend_ops ops = {
     timer_sunrise_get, timer_sunrise_set,
     sendspin_set_unpaired,
     do_not_disturb,
-    owner_eq, speaker_boost
+    owner_eq, speaker_boost,
+    led_listening_direction,
+    duck_percent
 };
 
 int le_linux_create(struct le_backend *b, const char *cfg)

@@ -47,8 +47,10 @@ class Adapter:
    req=json.loads(b.split(b'\n')[0]);self.calls.append(req);cmd=req['cmd']
    if self.kind=='wake' and cmd=='set_word':time.sleep(getattr(self,'set_word_delay',0))
    if self.kind=='wake' and cmd in ('subscribe','stream_audio'):
-    self.streams[cmd]=c;data={'subscribed':True} if cmd=='subscribe' else {'streaming':True,'format':'pcm_s16_le','sample_rate':16000,'channels':1,'frame_header_bytes':24,'sample_indexed':True}
-    c.sendall((json.dumps({'v':1,'id':req['id'],'ok':True,'data':data})+'\n').encode());return
+    data={'subscribed':True} if cmd=='subscribe' else {'streaming':True,'format':'pcm_s16_le','sample_rate':16000,'channels':1,'frame_header_bytes':24,'sample_indexed':True}
+    # Publishing permits the test thread to write PCM/events immediately. Finish
+    # the JSON ack first, or those writes can precede it and break the handshake.
+    c.sendall((json.dumps({'v':1,'id':req['id'],'ok':True,'data':data})+'\n').encode());self.streams[cmd]=c;return
    if getattr(self,'track',False):
     # Opt-in (#396): daemon state follows the setters so read-back tests see the change.
     if cmd=='set_volume':self.volume=req['args']['volume']
@@ -77,6 +79,42 @@ class Adapter:
   self.stop=True;self.thread.join(2);self.sock.close()
   for c in self.clients:
    with contextlib.suppress(OSError):c.close()
+class AdapterStreamHandshake(unittest.TestCase):
+ def test_streams_are_published_only_after_the_ack_is_sent(self):
+  from unittest.mock import patch
+  original=socket.socket.sendall
+  for cmd in ('subscribe','stream_audio'):
+   with self.subTest(cmd=cmd),tempfile.TemporaryDirectory(prefix='esphomed-ack-',dir=os.environ.get('TMPDIR')) as directory:
+    adapter=Adapter(pathlib.Path(directory)/'wake.sock','wake');client=socket.socket(socket.AF_UNIX);client.settimeout(2)
+    entered=threading.Event();release=threading.Event();sent=threading.Event()
+    def gated(sock,data,*args,**kwargs):
+     if b'"ok": true' in data:
+      entered.set()
+      if not release.wait(2):raise TimeoutError('ack gate was not released')
+      try:return original(sock,data,*args,**kwargs)
+      finally:sent.set()
+     return original(sock,data,*args,**kwargs)
+    try:
+     with patch.object(socket.socket,'sendall',gated):
+      client.connect(str(pathlib.Path(directory)/'wake.sock'));client.sendall((json.dumps({'v':1,'id':1,'cmd':cmd,'args':{}})+'\n').encode())
+      try:
+       self.assertTrue(entered.wait(1),'adapter did not reach the ack')
+       self.assertNotIn(cmd,adapter.streams,'a published socket lets PCM/events overtake the JSON ack')
+      finally:release.set();sent.wait(2)
+      ack=bytearray()
+      while b'\n' not in ack:
+       chunk=client.recv(4096);self.assertTrue(chunk,'closed before the ack');ack+=chunk
+      self.assertTrue(json.loads(ack)['ok']);end=time.monotonic()+1
+      while cmd not in adapter.streams and time.monotonic()<end:time.sleep(.01)
+      self.assertIn(cmd,adapter.streams)
+      if cmd=='stream_audio':
+       adapter.samples(0,count=1);self.assertEqual(client.recv(26,socket.MSG_WAITALL),struct.pack('<IHHQIIh',0x3153564c,1,0,0,1,0,0))
+      else:
+       adapter.wake(100);event=bytearray()
+       while b'\n' not in event:
+        chunk=client.recv(4096);self.assertTrue(chunk,'closed before the wake event');event+=chunk
+       self.assertEqual(json.loads(event)['event'],'wake_detected')
+    finally:release.set();client.close();adapter.close()
 class Daemon(unittest.TestCase):
  def setUp(self):
   self.assertTrue(os.access(BIN,os.X_OK), 'daemon executable is missing')
@@ -85,13 +123,15 @@ class Daemon(unittest.TestCase):
   self.privacy=self.p/'privacy';self.privacy.write_text('0\n');self.bus=self.p/'system.pcm';os.mkfifo(self.bus);self.busfd=os.open(self.bus,os.O_RDONLY|os.O_NONBLOCK);self.busbytes=bytearray()
   self.adapters={k:Adapter(self.p/(k+'.sock'),k) for k in ('audio','wake','radio','timer','led','agent')}
   s=socket.socket();s.bind(('127.0.0.1',0));self.port=s.getsockname()[1];s.close();self.clients=[]
-  cmd=[BIN,'--port',str(self.port),'--bind','127.0.0.1']+(['--plaintext'] if getattr(self,'plaintext',True) else [])+['--config',str(self.config),'--status-file',str(self.p/'status.json'),'--privacy-state',str(self.privacy),'--audio-bus',str(self.bus),'--mdns-socket',str(self.p/'missing-mdns')]
+  cmd=[BIN,'--port',str(self.port),'--bind','127.0.0.1']+(['--plaintext'] if getattr(self,'plaintext',True) else [])+['--config',str(self.config),'--status-file',str(self.p/'status.json'),'--privacy-state',str(self.privacy),'--audio-bus',str(self.bus),'--mdns-socket',str(self.p/'missing-mdns'),'--idme-root',str(self.p/'missing-idme')]
   for k in self.adapters:cmd+=['--'+k+'-socket',str(self.p/(k+'.sock'))]
-  cmd+=getattr(self,'extra_args',[]);self.proc=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE);end=time.monotonic()+3
+  cmd+=self.daemon_args()+getattr(self,'extra_args',[]);self.proc=subprocess.Popen(cmd,env=dict(os.environ,**self.daemon_env()),stdout=subprocess.PIPE,stderr=subprocess.PIPE);end=time.monotonic()+3
   while time.monotonic()<end:
    try:self.s=self.connect();break
    except ConnectionRefusedError:time.sleep(.01)
   else:self.fail(self.proc.communicate(timeout=1))
+ def daemon_args(self):return []
+ def daemon_env(self):return {}
  def connect(self):
   s=socket.create_connection(('127.0.0.1',self.port),1);s.settimeout(3);self.clients.append(s);return s
  def sound(self):
@@ -295,8 +335,9 @@ class Fixture(Daemon):
  def test_wake_start_requests_stt_not_ha_wake_word(self):
   # The wake word is detected on the device; asking HA to run its own wake
   # engine (USE_WAKE_WORD, bit 1) makes HA fail the run with wake-engine-missing.
+  # Field 4 carries VoiceAssistantAudioSettings with volume_multiplier = 1.0f.
   self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));a=self.adapters['wake'];a.wait_streams();a.samples(0);time.sleep(.1);a.wake(100)
-  t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(3,1),b);self.assertNotIn(num(3,3),b);self.assertIn(text(5,'Alexa'),b)
+  t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(3,1),b);self.assertNotIn(num(3,3),b);self.assertIn(text(4,b'\x1d'+struct.pack('<f',1.0)),b);self.assertIn(text(5,'Alexa'),b)
  def test_no_tts_run_end_continues_and_preserves_timers(self):
   self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));a=self.adapters['wake'];a.wait_streams();a.samples(0);time.sleep(.1);a.wake(100);self.assertEqual(receive(self.s)[0],90);self.s.sendall(frame(91))
   clears=len([r for r in self.adapters['timer'].calls if r['cmd']=='remote_clear'])
@@ -487,7 +528,7 @@ class ServerWakeStreams(Daemon):
  def test_server_run_streams_without_device_wake_and_stops_on_unsubscribe(self):
   self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));a=self.adapters['wake'];a.wait_streams()
   for i in range(0,6400,320):a.samples(i)
-  t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(1,1),b);self.assertIn(num(3,3),b);self.assertNotIn(b'Alexa',b)
+  t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(1,1),b);self.assertIn(num(3,3),b);self.assertIn(text(4,b'\x1d'+struct.pack('<f',1.0)),b);self.assertNotIn(b'Alexa',b)
   self.s.sendall(frame(91));t,b=receive(self.s);self.assertEqual(t,106)
   self.assertTrue(server_wake_status(self.p)['server_wake_streaming'])
   self.s.sendall(frame(89,num(1,0)))
@@ -524,6 +565,51 @@ class ServerWakeMuteStops(Daemon):
    t,b=receive(self.s)
    if t==90:break
   self.assertIn(num(1,1),b);self.assertIn(num(3,3),b)
+# Some boards' idme carries only mac_addr = "0" and no usable MAC, so identity
+# falls back to wlan0's factory address; a configured or idme MAC still takes
+# precedence.
+IDENTITY_BASE={'hostname':'fixture-satellite','ha_protocol':'esphome','voice_assistant_mode':1,'esphome_noise_key':''}
+class WlanFactoryIdentity(Daemon):
+ config_fields=IDENTITY_BASE
+ def daemon_args(self):
+  self.wlan=self.p/'wlan0-address';self.wlan.write_text('a4:5e:60:12:34:56\n')
+  return ['--wlan-mac-path',str(self.wlan)]
+ def test_fallback_mac_is_identity(self):
+  self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'a4:5e:60:12:34:56'),b)
+# A sysfs-shaped path makes the daemon ask the driver for the permanent
+# address; when the driver has none (this fixture directory is not an
+# interface) the current /sys address is the fallback.
+class WlanDriverWithoutPermanent(Daemon):
+ config_fields=IDENTITY_BASE
+ def daemon_args(self):
+  iface=self.p/'wlan0';iface.mkdir();self.wlan=iface/'address';self.wlan.write_text('a4:5e:60:12:34:56\n')
+  return ['--wlan-mac-path',str(self.wlan)]
+ def test_current_address_is_the_fallback(self):
+  self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'a4:5e:60:12:34:56'),b)
+class IdmeMacBeatsWlan(WlanFactoryIdentity):
+ def daemon_args(self):
+  d=self.p/'idme'/'wifi_mac_addr';d.mkdir(parents=True);(d/'value').write_text('00:11:22:33:44:55\n')
+  return ['--idme-root',str(self.p/'idme')]+super().daemon_args()
+ def test_fallback_mac_is_identity(self):
+  self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'00:11:22:33:44:55'),b);self.assertNotIn(text(3,'a4:5e:60:12:34:56'),b)
+class WlanFactoryRejected(unittest.TestCase):
+ # A locally administered or group address is not a board identity.
+ def setUp(self):
+  self.assertTrue(os.access(BIN,os.X_OK), 'daemon executable is missing')
+  self.tmp=tempfile.TemporaryDirectory(prefix='esphomed-mac-',dir=os.environ.get('TMPDIR'));self.p=pathlib.Path(self.tmp.name)
+  self.config=self.p/'config.json';self.config.write_text(json.dumps(IDENTITY_BASE))
+  self.wlan=self.p/'wlan0-address';(self.p/'privacy').write_text('0\n')
+ def tearDown(self):self.tmp.cleanup()
+ def test_local_group_and_malformed_addresses_are_refused(self):
+  for mac in ('02:00:00:00:00:01','03:00:00:00:00:01','a4:5e:60:12:34:zz','01:00:00:00:00:00'):
+   self.wlan.write_text(mac+'\n')
+   proc=subprocess.run([BIN,'--port','60530','--config',str(self.config),'--privacy-state',str(self.p/'privacy'),'--idme-root',str(self.p/'missing-idme'),'--wlan-mac-path',str(self.wlan)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=60)
+   self.assertEqual(proc.returncode,1,(mac,proc.stderr))
+   self.assertIn(b'invalid config or missing stable MAC',proc.stderr)
+ def test_missing_wlan_address_is_refused(self):
+  os.unlink(self.wlan) if self.wlan.exists() else None
+  proc=subprocess.run([BIN,'--config',str(self.config),'--privacy-state',str(self.p/'privacy'),'--idme-root',str(self.p/'missing-idme'),'--wlan-mac-path',str(self.wlan)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=60)
+  self.assertEqual(proc.returncode,1,proc.stderr)
 class ServerWakeDefaultOff(Daemon):
  config_fields=API_HA_CONFIG
  def test_default_off_never_streams_without_device_wake(self):
@@ -532,4 +618,52 @@ class ServerWakeDefaultOff(Daemon):
   time.sleep(.3);self.s.settimeout(.3)
   with self.assertRaises(TimeoutError):receive(self.s)
   a.wake(4000);self.s.settimeout(3);t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(1,1),b);self.assertNotIn(num(3,3),b)
+# U541: a voice turn Home Assistant ends without a reply (TTS announced, no
+# TTS_END audio, then RUN_END) must not leave the ring thinking until the
+# 120 s turn timeout. Real playback is never cut: RUN_END while audio plays
+# still waits for it, and a delayed TTS_END before RUN_END still plays.
+class AbandonedTurn(Daemon):
+ # Reuse the HTTP audio fixture plumbing, not Fixture's inherited tests.
+ http_audio=Fixture.http_audio;wait_completion=Fixture.wait_completion
+ def start(self):
+  self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));a=self.adapters['wake'];a.wait_streams();a.samples(0);time.sleep(.1);a.wake(100)
+  self.assertEqual(receive(self.s)[0],90);self.s.sendall(frame(91));self.s.sendall(frame(92,num(1,12)))
+  end=time.monotonic()+2
+  while time.monotonic()<end:
+   t,b=receive(self.s)
+   if t==106 and b==num(2,1):break
+  self.assertTrue(json.loads((self.p/'status.json').read_text())['in_progress']);return a
+ def announce(self,url):self.s.sendall(frame(92,num(1,7)+text(2,text(1,'url')+text(2,url))))
+ def ended(self):
+  # The turn must end bounded after RUN_END, well inside the 120 s turn
+  # timeout. No audio was ever played, so there is no 120 completion: the
+  # daemon ends the run by sending HA the stop request (90) and going idle.
+  end=time.monotonic()+4
+  while time.monotonic()<end:
+   self.s.settimeout(.1)
+   try:t,b=receive(self.s)
+   except TimeoutError:continue
+   if t==90 and b==num(1,0):break
+  else:self.fail('turn with announced TTS and no TTS_END stayed open until the turn timeout')
+  self.s.settimeout(3);time.sleep(.2);status=json.loads((self.p/'status.json').read_text());self.assertFalse(status['in_progress']);self.assertEqual(status['last_result'],'success')
+  stops=[r['args'] for r in self.adapters['led'].calls if r['cmd']=='pattern' and r['args'].get('name')=='stop' and r['args'].get('owner')=='esphome'];self.assertEqual(len(stops),1,'ring must go idle exactly once, not stay thinking')
+ def test_run_end_after_announced_tts_without_tts_end_ends_the_turn(self):
+  wav=io.BytesIO()
+  with wave.open(wav,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(48000);w.writeframes(struct.pack('<h',1400)*1000)
+  self.start();self.announce(self.http_audio(wav.getvalue()));self.s.sendall(frame(92,num(1,2)));self.ended()
+  with contextlib.suppress(BlockingIOError):os.read(self.busfd,1<<20)
+  time.sleep(.3)
+  with contextlib.suppress(BlockingIOError):self.busbytes+=os.read(self.busfd,1<<20)
+  self.assertFalse(self.busbytes,'a run that ended without TTS_END must not play anything')
+  a=self.adapters['wake'];a.samples(6400);a.wake(6600);t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(1,1),b,'next turn must be accepted after the abandoned one is cleared')
+ def test_run_end_with_unplayable_announced_tts_is_not_a_playback_error(self):
+  # The run ended before playback was attempted: that is a finished turn, not a playback failure.
+  self.start();self.announce('http://127.0.0.1:1/never.wav');self.s.sendall(frame(92,num(1,2)));self.ended()
+ def test_delayed_tts_before_run_end_still_plays(self):
+  wav=io.BytesIO()
+  with wave.open(wav,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(48000);w.writeframes(struct.pack('<h',1400)*1000)
+  data=wav.getvalue();pcm=struct.pack('<h',1400)*2000
+  self.start();self.s.sendall(frame(92,num(1,100)+text(2,text(1,'tts_start_streaming')+text(2,'1'))))
+  time.sleep(.4);self.s.sendall(frame(92,num(1,8)+text(2,text(1,'url')+text(2,self.http_audio(data)))));self.wait_completion();self.assertEqual(self.sound(),pcm)
+  self.s.sendall(frame(92,num(1,2)));time.sleep(.2);self.assertFalse(json.loads((self.p/'status.json').read_text())['in_progress'])
 if __name__=='__main__':unittest.main()

@@ -7,8 +7,21 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+/*
+ * The scheduled times below are written as UTC offsets from SYNCED_EPOCH
+ * (`+ 7 * 3600 + 1800` for 07:30), while the scheduler resolves a wall-clock
+ * hour with mktime() in the host's zone.  Pinning TZ makes the two agree; on a
+ * host set to Europe/Zurich the same test failed by exactly one hour.
+ */
+static void pin_utc_zone(void)
+{
+    if (setenv("TZ", "UTC", 1) == 0)
+        tzset();
+}
 
 #define BOOT_EPOCH 10LL
 #define SYNCED_EPOCH 1767225600LL
@@ -55,6 +68,13 @@ static void assert_audio_refresh_and_snapshot(const char *path,
     le_timerd_test_monotonic_enabled = 1;
     le_timerd_test_monotonic_ms = 1000;
     assert(le_timer_step(&context.timers, 1000, SYNCED_EPOCH, NULL, 0) == 1);
+    assert(!alarm_ringing(&context));
+    context.timers.timers[0].kind = LE_TIMER_ALARM;
+    assert(alarm_ringing(&context));
+    context.timers.timers[0].reminder = 1;
+    assert(!alarm_ringing(&context));
+    context.timers.timers[0].reminder = 0;
+    context.timers.timers[0].kind = LE_TIMER_COUNTDOWN;
     context.next_ring_ms = 0;
     le_timerd_test_block_audio_ms = 2000;
     ring_tick(&context, 1000);
@@ -108,6 +128,8 @@ static void assert_post_commit_retry(const char *path, const char *backup,
 int main(void)
 {
     const char *path = "/tmp/libreecho-timer-persistence-test";
+
+    pin_utc_zone();
     char backup[128];
     char text[256];
     struct context context;
