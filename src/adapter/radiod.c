@@ -525,8 +525,10 @@ static int icy_open(struct icy_stream *st, int fd, const char *host,
                     status == 307 || status == 308) {
                     redirect_url[0] = '\0';
                     if (header_value(headers, "location", location,
-                                     sizeof(location)) < 0 || !location[0])
+                                     sizeof(location)) < 0 || !location[0]) {
+                        le_log_warn("radiod: redirect response rejected: missing or invalid Location");
                         return -1;
+                    }
                     snprintf(redirect_url, sizeof(redirect_url), "%s", location);
                     return -2;           /* caller follows the redirect */
                 }
