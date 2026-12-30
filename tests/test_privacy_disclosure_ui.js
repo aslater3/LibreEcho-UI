@@ -10,7 +10,7 @@ async function page(overrides={},failWrite='',pipelineResult=null) {
   const $=id=>{if(!elements.has(id))elements.set(id,{value:'',checked:false});return elements.get(id);};
   const context={content,state,$,console,bindDirty(){},setBusy:value=>{state.busy=value;},toast:(message,error)=>toasts.push({message,error}),
     esc:value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
-    panel:(title,body)=>title+body,toggle:()=>'',select:()=>'',field:()=>'',saveButton:()=>'',
+    panel:(title,body)=>title+body,more:(...parts)=>parts.join(''),toggle:()=>'',select:()=>'',field:()=>'',saveButton:()=>'',
     api:async(path,options)=>{
       if(options?.method==='PUT') {
         const body=JSON.parse(options.body);writes.push({path,body});

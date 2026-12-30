@@ -15,6 +15,7 @@ function pick(pattern) {
 const code = [/^function esc\(/, /^function field\(/, /^function action\(/, /^const PEER_TRUST=/, /^function keyId\(/,
     /^function pairingBox\(/, /^function peerRow\(/].map(pick).join('\n');
 const sandbox = {};
+sandbox.more = (...parts) => parts.join('');
 vm.createContext(sandbox);
 vm.runInContext(code + '\nthis.pairingBox=pairingBox;this.peerRow=peerRow;this.keyId=keyId;', sandbox);
 const { pairingBox, peerRow, keyId } = sandbox;

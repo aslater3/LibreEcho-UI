@@ -1,4 +1,4 @@
-/* Contract and interaction checks for the About/System provenance presentation. */
+/* Contract and interaction checks for the About provenance presentation. */
 'use strict';
 const assert = require('assert');
 const fs = require('fs');
@@ -78,7 +78,6 @@ const context = {
 vm.createContext(context);
 const APP_SOURCE = fs.readFileSync('web/js/app.js', 'utf8');
 vm.runInContext(APP_SOURCE, context, { filename: 'app.js' });
-assert(APP_SOURCE.includes('provenancePanel(provenance)'), 'System uses the provenance presenter');
 assert(APP_SOURCE.includes('provenancePanel(p)'), 'About uses the provenance presenter');
 const provenancePanel = vm.runInContext('provenancePanel', context);
 const bindProvenanceCopy = vm.runInContext('bindProvenanceCopy', context);
@@ -117,8 +116,8 @@ const html = provenancePanel({
     }
 });
 assert.strictEqual((html.match(/<tr>/g) || []).length, 8, 'component header/five rows plus authority header/one row');
-assert.strictEqual((html.match(/<details/g) || []).length, 7, 'five rows plus build identity and authority details');
-assert.strictEqual((html.match(/<summary/g) || []).length, 7, 'every native details control has a summary');
+assert.strictEqual((html.match(/<details(?! class="help")/g) || []).length, 7, 'five rows plus build identity and authority details');
+assert.strictEqual((html.match(/<summary/g) || []).length, 8, 'every native details control has a summary');
 assert(html.includes('class="data-table provenance-table"'));
 assert(html.includes('radar-puffin-v0.13.11'));
 assert(html.includes('Installed · Running · Candidate runtime present · Restart required · Installed'));

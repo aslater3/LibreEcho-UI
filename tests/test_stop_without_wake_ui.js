@@ -44,11 +44,11 @@ globalThis.prompt = () => '';
 globalThis.fetch = () => new Promise(() => {});
 globalThis.URL = { createObjectURL: () => 'blob:unused', revokeObjectURL() {} };
 vm.runInThisContext(fs.readFileSync('web/js/app.js', 'utf8'), { filename: 'app.js' });
-// index.html loads integrations-ui.js after app.js, so its Integrations page is
+// index.html loads integrations-ui.js after app.js, so its Assistant page is
 // the live one; load the real browser files in the same order here.
 vm.runInThisContext(fs.readFileSync('web/js/integrations-ui.js', 'utf8'), { filename: 'integrations-ui.js' });
 const state = vm.runInThisContext('state');
-const integrationsPage = vm.runInThisContext('integrationsPage');
+const assistantPage = vm.runInThisContext('assistantPage');
 globalThis.setTimeout = () => 1;
 globalThis.clearTimeout = () => {};
 
@@ -66,14 +66,14 @@ function lastPutBody(path) { const all = puts.filter(x => x.path === path); retu
 
 
 async function main() {
-    state.page = 'Integrations';
+    state.page = 'Assistant';
 
     // Off by default: a daemon that reports false (or an older one that
     // reports nothing) renders the switch unchecked.
     assistant = { provider: 'openai-codex', enabled: true, authenticated: true,
         provider_name: 'ChatGPT', model: 'gpt-5.4', prompt: 'Reply briefly.',
         clock_format: '12' };
-    await integrationsPage();
+    await assistantPage();
     const html = content.innerHTML;
     const match = html.match(/<input class="toggle-input" id="assistant-stop-without-wake" type="checkbox" ([^>]*)>/);
     if (!match) throw new Error('device assistant panel did not render the stop-without-wake switch');
@@ -98,7 +98,7 @@ async function main() {
 
     // A device that has it on renders it checked, and turning it off saves false.
     assistant.stop_without_wake = true;
-    await integrationsPage();
+    await assistantPage();
     if (!/id="assistant-stop-without-wake" type="checkbox" checked/.test(content.innerHTML))
         throw new Error('an enabled setting must render checked');
     document.querySelector('#assistant-stop-without-wake').checked = false;

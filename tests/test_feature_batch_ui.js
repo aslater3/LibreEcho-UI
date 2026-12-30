@@ -132,6 +132,7 @@ const networkPage = vm.runInThisContext('networkPage');
 const devicePage = vm.runInThisContext('devicePage');
 const newsHtml = vm.runInThisContext('newsHtml');
 const systemPage = vm.runInThisContext('systemPage');
+const logsPage = vm.runInThisContext('logsPage');
 const bindVoiceHistory = vm.runInThisContext('bindVoiceHistory');
 const voiceHistoryLoad = vm.runInThisContext('voiceHistoryLoad');
 const voiceHistoryDetail = vm.runInThisContext('voiceHistoryDetail');
@@ -151,6 +152,7 @@ function defaultRoute(path, method) {
     if (path === '/status') return { device_state: 'online', uptime_seconds: 1 };
     if (path === '/device') return { name: 'LibreEcho', hostname: 'libreecho', os_version: '0.14.0', room: 'Kitchen <b>' };
     if (path === '/system/features') return {};
+    if (path === '/logs') return { entries: [], capacity: 128 };
     if (path === '/system/update') return { supported: false };
     if (path === '/assistant/latency') return { turns: [], history_generation: 1 };
     if (path === '/assistant/history') return method === 'DELETE' ? {} : { turns: [], history_generation: 1 };
@@ -403,14 +405,15 @@ async function caseSshStatusNote() {
    power actions. */
 async function caseRecoveryMode() {
     resetDom(); resetCalls();
-    state.page = 'Device'; state.renderGeneration++;
-    await devicePage(); clearTimers();
+    state.page = 'Updates & Backup'; state.renderGeneration++;
+    await systemPage(); clearTimers();
     const html = content.innerHTML;
-    has(html, 'Recovery and reflash', 'Device page renders the recovery and reflash panel');
+    has(html, 'Recovery and reflash', 'Updates & Backup renders the recovery and reflash panel');
     has(html, 'without opening the case', 'the panel says no case opening is needed');
     has(html, 'LibreEcho itself is not changed', 'the panel says only a one-time flag is set');
     has(html, 'hold the mute button', 'the panel gives the hardware fallback');
-    const power = html.slice(html.indexOf('Power controls'), html.indexOf('Recovery and reflash'));
+    const power = html.slice(html.indexOf('<h3>Factory reset</h3>'));
+    check(power.includes('power-reset'), 'factory reset has its own panel');
     check(!power.includes('power-bootloader'), 'recovery mode is not among the destructive power buttons');
     await $app('#power-bootloader').onclick(); clearTimers();
     const call = callsFor('/system/reboot-bootloader', 'POST')[0];
@@ -420,7 +423,7 @@ async function caseRecoveryMode() {
     checkEqual(callsFor('/system/factory-reset').length + callsFor('/system/reboot').length, 0, 'no other power action is sent');
 }
 
-/* #188: the System page offers the setup colour scheme, saved on the device,
+/* #188: the General page offers the setup colour scheme, saved on the device,
    and the header light/dark button also saves the choice on the device. */
 async function caseAppearance() {
     routes['/ui/preferences'] = method => (method === 'GET' ? { ui_theme: 'setup', color_mode: 'dark' } : {});
@@ -428,10 +431,10 @@ async function caseAppearance() {
     routes['/system/update'] = { supported: true, current_slot: 'a', inactive_slot: 'b', state: 'idle', progress: 0, channel: 'stable', latest_version: '0.14.0', automatic_updates: false, rollback_available: false, source_reachable: 'true' };
     try {
         resetDom(); resetCalls();
-        state.page = 'System'; state.renderGeneration++;
-        await systemPage(); await settle(5); clearTimers();
+        state.page = 'General'; state.renderGeneration++;
+        await devicePage(); await settle(5); clearTimers();
         const html = content.innerHTML;
-        has(html, 'Appearance', 'System page renders the Appearance panel');
+        has(html, 'Appearance', 'General page renders the Appearance panel');
         check(/id="ui-theme-setup"[^>]*checked/.test(html), 'the saved setup theme renders switched on');
         $app('#ui-theme-setup').checked = false;
         await $app('#save-appearance').onclick(); clearTimers();
@@ -441,7 +444,7 @@ async function caseAppearance() {
         resetCalls();
         routes['/ui/preferences'] = () => { throw new Error('unavailable'); };
         state.renderGeneration++;
-        await systemPage(); await settle(5); clearTimers();
+        await devicePage(); await settle(5); clearTimers();
         check(!content.innerHTML.includes('id="save-appearance"'), 'an older daemon without preferences shows no Appearance panel');
     } finally {
         delete routes['/ui/preferences'];
@@ -449,7 +452,7 @@ async function caseAppearance() {
     }
 }
 
-/* #170: the System page switches the owner's local services and shows their state. */
+/* #170: the Diagnostics page switches the owner's local services and shows their state. */
 async function caseLocalServices() {
     routes['/local-services'] = method => (method === 'GET'
         ? { available: true, enabled: true, path_safe: true, state: 'running', services: [{ name: 'dropbear', state: 'running' }, { name: '<b>x', state: 'failed' }] }
@@ -458,10 +461,10 @@ async function caseLocalServices() {
     routes['/system/update'] = { supported: true, current_slot: 'a', inactive_slot: 'b', state: 'idle', progress: 0, channel: 'stable', latest_version: '0.14.0', automatic_updates: false, rollback_available: false, source_reachable: 'true' };
     try {
         resetDom(); resetCalls();
-        state.page = 'System'; state.renderGeneration++;
-        await systemPage(); await settle(5); clearTimers();
+        state.page = 'Diagnostics'; state.renderGeneration++;
+        await logsPage(); await settle(5); clearTimers();
         const html = content.innerHTML;
-        has(html, 'Local services', 'System page renders the local services panel');
+        has(html, 'Local services', 'Diagnostics page renders the local services panel');
         check(/id="local-services"[^>]*checked/.test(html), 'the switch reflects the device state');
         has(html, '<dt>dropbear</dt>', 'services are listed by name');
         check(!html.includes('<b>x'), 'service names are escaped');
@@ -470,7 +473,7 @@ async function caseLocalServices() {
         checkEqual(JSON.stringify(lastBody('/local-services', 'PUT')), JSON.stringify({ enabled: false }), 'saving PUTs the switch');
         routes['/local-services'] = () => ({ available: false, enabled: false, path_safe: true, state: 'unavailable', services: [] });
         resetDom(); state.renderGeneration++;
-        await systemPage(); await settle(5); clearTimers();
+        await logsPage(); await settle(5); clearTimers();
         check(/id="local-services"[^>]*disabled/.test(content.innerHTML), 'the switch is disabled when the build has no supervisor');
     } finally {
         delete routes['/local-services'];
@@ -478,14 +481,14 @@ async function caseLocalServices() {
     }
 }
 
-/* #64: the optional room is edited on the Device page and saved on its own,
+/* #64: the optional room is edited on the General page and saved on its own,
    so it works whatever the assistant's state; bad input never reaches the API. */
 async function caseDeviceRoom() {
     resetDom(); resetCalls();
-    state.page = 'Device'; state.renderGeneration++;
+    state.page = 'General'; state.renderGeneration++;
     await devicePage(); clearTimers();
     const html = content.innerHTML;
-    has(html, 'id="room"', 'Device page renders the room field');
+    has(html, 'id="room"', 'General page renders the room field');
     has(html, 'value="Kitchen &lt;b&gt;"', 'the stored room is shown, escaped');
     has(html, 'maxlength="48"', 'the room field is bounded to the server limit');
     has(html, 'id="save-room"', 'the room has its own Save');
@@ -627,12 +630,12 @@ async function caseUsbCapabilityGate() {
     resetDom(); resetCalls();
     routes['/storage/usb'] = Object.assign({}, USB, { playable_formats: ['mp3', 'opus', 'ogg'] });
     state.data.status = { simulated: true };
-    state.page = 'System'; state.renderGeneration++;
+    state.page = 'Diagnostics'; state.renderGeneration++;
     $app('#feature-usb-host').checked = true;
-    await systemPage(); await settle(5); clearTimers();
+    await logsPage(); await settle(5); clearTimers();
     $app('#feature-usb-host').checked = true;
     state.features = { usb_host: true };
-    await systemPage(); await settle(5); clearTimers();
+    await logsPage(); await settle(5); clearTimers();
     has($app('#usb-storage').innerHTML, 'clip.opus', 'USB listing shows the opus file');
     check(/clip\.opus[\s\S]{0,80}Play/.test($app('#usb-storage').innerHTML),
         'with Opus advertised, a .opus file offers Play');
@@ -645,10 +648,10 @@ async function caseUsbCapabilityGate() {
     /* Opus absent: .opus is listed but not playable; .mp3 still plays. */
     resetDom(); resetCalls();
     routes['/storage/usb'] = Object.assign({}, USB, { playable_formats: ['mp3'] });
-    state.page = 'System'; state.renderGeneration++;
+    state.page = 'Diagnostics'; state.renderGeneration++;
     $app('#feature-usb-host').checked = true;
     state.features = { usb_host: true };
-    await systemPage(); await settle(5); clearTimers();
+    await logsPage(); await settle(5); clearTimers();
     const gate = $app('#usb-storage').innerHTML;
     check(/song\.mp3[\s\S]{0,80}Play/.test(gate), 'mp3 still offers Play without an Opus decoder');
     check(!/clip\.opus[\s\S]{0,80}Play/.test(gate), 'without Opus advertised, .opus offers no Play');
@@ -662,10 +665,10 @@ async function caseUsbCapabilityGate() {
     resetDom(); resetCalls();
     routes['/storage/usb'] = Object.assign({}, USB);
     delete routes['/storage/usb'].playable_formats;
-    state.page = 'System'; state.renderGeneration++;
+    state.page = 'Diagnostics'; state.renderGeneration++;
     $app('#feature-usb-host').checked = true;
     state.features = { usb_host: true };
-    await systemPage(); await settle(5); clearTimers();
+    await logsPage(); await settle(5); clearTimers();
     check(!/clip\.opus[\s\S]{0,80}Play/.test($app('#usb-storage').innerHTML),
         'a missing capability is treated as mp3-only, never opus');
 }

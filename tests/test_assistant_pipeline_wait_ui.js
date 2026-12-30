@@ -44,7 +44,7 @@ globalThis.prompt = () => '';
 globalThis.fetch = () => new Promise(() => {});
 globalThis.URL = { createObjectURL: () => 'blob:unused', revokeObjectURL() {} };
 vm.runInThisContext(fs.readFileSync('web/js/app.js', 'utf8'), { filename: 'app.js' });
-// index.html loads integrations-ui.js after app.js, so its Integrations page is
+// index.html loads integrations-ui.js after app.js, so its Assistant page is
 // the live one; load the real browser files in the same order here.
 vm.runInThisContext(fs.readFileSync('web/js/integrations-ui.js', 'utf8'), { filename: 'integrations-ui.js' });
 const state = vm.runInThisContext('state');
@@ -88,8 +88,8 @@ function eq(actual, expected, what) {
 }
 const writes = () => log.filter(x => x.startsWith('PUT'));
 async function toggleOn() {
-    state.page = 'Integrations';
-    await integrationsPage();
+    state.page = 'Assistant';
+    await assistantPage();
     arm();
     const input = document.querySelector('#use-local-provider');
     input.checked = true;
@@ -138,9 +138,9 @@ async function main() {
 
     // 6. Local LLM settings save uses the same wait.
     reset(['pending', 'ready']);
-    state.page = 'Integrations';
+    state.page = 'Assistant';
     assistant.enabled = true;
-    await integrationsPage();
+    await assistantPage();
     arm();
     document.querySelector('#local-base-url').value = 'http://192.0.2.10:8000/v1';
     document.querySelector('#local-model').value = 'm';
@@ -151,7 +151,7 @@ async function main() {
     // 7. Local LLM save with a failed restart never reaches /assistant.
     reset(['failed']); armed.error = 'Voice pipeline daemon restart failed';
     assistant.enabled = true;
-    await integrationsPage();
+    await assistantPage();
     arm();
     await document.querySelector('#save-local-assistant').onclick();
     if (log.includes('PUT /assistant')) throw new Error('local save sent /assistant after a failed restart');
@@ -160,9 +160,9 @@ async function main() {
     // 8. Turning Local LLM off in custom mode restores the local pipeline and waits
     //    for that restart before the page re-renders.
     reset(['pending', 'ready']);
-    state.page = 'Integrations';
+    state.page = 'Assistant';
     assistant.enabled = true;
-    await integrationsPage();
+    await assistantPage();
     arm();
     const off = document.querySelector('#use-local-provider');
     off.checked = false;

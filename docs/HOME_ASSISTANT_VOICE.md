@@ -27,7 +27,7 @@ voice. `waked`, `micd`, `audiod`, calibration and AEC remain device-side owners.
 Only final post-AEC mono 16-bit PCM at 16 kHz is sent upstream; raw microphone
 lanes are not exposed.
 
-If a room is set on the Device page, it is sent as the ESPHome
+If a room is set on the General page, it is sent as the ESPHome
 `suggested_area`, so Home Assistant places the device in that area when it is
 first added, and Assist can then target "the lights" in that area. Home
 Assistant only applies a suggested area when the device is added; for a device

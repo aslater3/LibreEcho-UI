@@ -291,8 +291,8 @@ async function caseUsbCapability(browser) {
   }));
   await page.route('**/api/v1/storage/usb/play', route => route.fulfill({ contentType: 'application/json', body: envelope({ playing: true }) }));
 
-  await page.goto(`${baseURL}/system`);
-  await waitForPage(page, 'System');
+  await page.goto(`${baseURL}/diagnostics`);
+  await waitForPage(page, 'Diagnostics');
   await page.waitForSelector('#usb-storage .usb-list', { timeout: 8000 });
   let html = await page.locator('#usb-storage').innerHTML();
   check(/clip\.opus[\s\S]{0,120}usb-play|usb-play[\s\S]{0,120}clip\.opus/.test(html), 'with Opus advertised, a .opus file gets a Play button');
@@ -306,8 +306,8 @@ async function caseUsbCapability(browser) {
   formats = ['mp3'];
   await page.locator('#nav').getByText('Overview', { exact: true }).click();
   await waitForPage(page, 'Overview');
-  await page.locator('#nav').getByText('System', { exact: true }).click();
-  await waitForPage(page, 'System');
+  await page.locator('#nav').getByText('Diagnostics', { exact: true }).click();
+  await waitForPage(page, 'Diagnostics');
   await page.waitForSelector('#usb-storage .usb-list', { timeout: 8000 });
   html = await page.locator('#usb-storage').innerHTML();
   check(/song\.mp3[\s\S]{0,120}usb-play|usb-play[\s\S]{0,120}song\.mp3/.test(html), 'mp3 still offers Play without an Opus decoder');

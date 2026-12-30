@@ -91,7 +91,7 @@ const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r)
     assert(t.body.classList.contains('auth-pending'),'shell exposed before the first route rendered');
     await settle();
     assert(!t.body.classList.contains('auth-pending'),`${route}: startup never finished`);
-    assert.equal(t.page(),route==='/device'?'Device':'Privacy',`${route}: wrong route`);
+    assert.equal(t.page(),route==='/device'?'General':'Privacy',`${route}: wrong route`);
     assert.equal(t.node('#device-online').innerHTML,'<span></span>idle',
       `${route}: sidebar must show the reported device state, not Connecting`);
     assert.equal(t.node('#sidebar-uptime').textContent,'Uptime: 1d 1h 1m',
@@ -114,7 +114,7 @@ const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r)
   t.context.location.pathname='/device';
   await vm.runInContext("showPage(pageFromLocation(),false)", t.context);
   await settle();
-  assert.equal(t.page(),'Device','history navigation must land on the deep-linked route');
+  assert.equal(t.page(),'General','history navigation must land on the deep-linked route');
   assert.equal(t.node('#device-online').innerHTML,'<span></span>listening',
     'going back to a deep link must keep the last known state');
   assert.equal(t.node('#sidebar-uptime').textContent,'Uptime: 1h 1m');

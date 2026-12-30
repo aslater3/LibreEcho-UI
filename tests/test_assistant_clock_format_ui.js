@@ -1,4 +1,4 @@
-/* Behavioral coverage for the spoken clock-format setting on the Integrations page. */
+/* Behavioral coverage for the spoken clock-format setting on the Assistant page. */
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -44,11 +44,11 @@ globalThis.prompt = () => '';
 globalThis.fetch = () => new Promise(() => {});
 globalThis.URL = { createObjectURL: () => 'blob:unused', revokeObjectURL() {} };
 vm.runInThisContext(fs.readFileSync('web/js/app.js', 'utf8'), { filename: 'app.js' });
-// index.html loads integrations-ui.js after app.js, so its Integrations page is
+// index.html loads integrations-ui.js after app.js, so its Assistant page is
 // the live one; load the real browser files in the same order here.
 vm.runInThisContext(fs.readFileSync('web/js/integrations-ui.js', 'utf8'), { filename: 'integrations-ui.js' });
 const state = vm.runInThisContext('state');
-const integrationsPage = vm.runInThisContext('integrationsPage');
+const assistantPage = vm.runInThisContext('assistantPage');
 globalThis.setTimeout = () => 1;
 globalThis.clearTimeout = () => {};
 
@@ -65,14 +65,14 @@ globalThis.api = async (path, opt = {}) => {
 function lastPutBody(path) { const all = puts.filter(x => x.path === path); return all.length ? all[all.length - 1].body : undefined; }
 
 async function main() {
-    state.page = 'Integrations';
+    state.page = 'Assistant';
 
     // A selected OpenAI-compatible local assistant renders the spoken time
     // selector, showing the format the daemon reported.
     assistant = { provider: 'openai-compatible', enabled: true,
         base_url: 'http://192.0.2.10:8000/v1', model: 'gemma-3-4b',
         prompt: 'Reply briefly.', clock_format: '24' };
-    await integrationsPage();
+    await assistantPage();
     if (!content.innerHTML.includes('id="local-clock-format"'))
         throw new Error('local assistant panel did not render the spoken time selector');
     if (!content.innerHTML.includes('<option value="24" selected>'))
@@ -99,7 +99,7 @@ async function main() {
     assistant = { provider: 'openai-codex', enabled: true, authenticated: true,
         provider_name: 'ChatGPT', model: 'gpt-5.4', prompt: 'Reply briefly.',
         clock_format: '12' };
-    await integrationsPage();
+    await assistantPage();
     if (!content.innerHTML.includes('id="local-clock-format"') ||
         !content.innerHTML.includes('id="assistant-clock-format"'))
         throw new Error('both assistant panels should render distinct spoken time selectors');

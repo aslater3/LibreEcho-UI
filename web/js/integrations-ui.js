@@ -61,7 +61,7 @@ function bindChatgptSignIn(prefix,a) {
       await api('/assistant/auth/start',{method:'POST',body:'{}'});
       toast('ChatGPT device sign-in started');
     } catch(error) { toast(error.message,true); }
-    finally { setBusy(false); await integrationsPage(); }
+    finally { setBusy(false); await assistantPage(); }
   };
   if($('#'+prefix+'-auth-poll'))$('#'+prefix+'-auth-poll').onclick=()=>assistantAction('/assistant/auth/poll','Sign-in status checked');
   if($('#'+prefix+'-logout'))$('#'+prefix+'-logout').onclick=()=>{
@@ -75,10 +75,10 @@ function scheduleChatgptAuthPoll(a) {
   clearTimeout(state.timer);
   if(!chatgptAccount(a).waiting)return;
   state.timer=setTimeout(async()=>{
-    if(state.page!=='Integrations')return;
+    if(state.page!=='Assistant')return;
     try {
       await api('/assistant/auth/poll',{method:'POST',body:'{}'});
-      await integrationsPage();
+      await assistantPage();
     } catch(error) { toast(error.message,true); }
   },3000);
 }
@@ -213,7 +213,7 @@ async function setLiveProvider(enabled,assistant) {
   if(state.busy)return;
   if(enabled&&!chatgptAccount(assistant).signedIn) {
     toast('Sign in to ChatGPT before enabling GPT-Live',true);
-    try { await integrationsPage(); } catch(error) { toast(error.message,true); }
+    try { await assistantPage(); } catch(error) { toast(error.message,true); }
     return;
   }
   setBusy(true);
@@ -226,7 +226,7 @@ async function setLiveProvider(enabled,assistant) {
   } catch(error) {
     toast(error.message,true);
   } finally {
-    setBusy(false); try{ await integrationsPage(); }catch(error){ toast(error.message,true); }
+    setBusy(false); try{ await assistantPage(); }catch(error){ toast(error.message,true); }
   }
 }
 
@@ -277,7 +277,7 @@ async function waitForPipelineRestart(result) {
   /* No restart object: nothing was tracked (mock backend), nothing to wait for. */
   if(!restart)return;
   while(restart?.state==='pending') {
-    if(Date.now()>=deadline)throw new Error('Voice pipeline restart timed out; check the Integrations page and try again');
+    if(Date.now()>=deadline)throw new Error('Voice pipeline restart timed out; check the Assistant page and try again');
     await integrationsSleep(PIPELINE_RESTART_POLL_MS);
     restart=(await api('/voice-pipeline'))?.restart;
   }
@@ -299,7 +299,7 @@ async function setAssistantProvider(provider,enabled,pipeline,assistant) {
   if(state.busy)return;
   if(enabled&&provider==='openai-codex'&&!chatgptAccount(assistant).signedIn) {
     toast('Sign in to ChatGPT before enabling this assistant',true);
-    try { await integrationsPage(); } catch(error) { toast(error.message,true); }
+    try { await assistantPage(); } catch(error) { toast(error.message,true); }
     return;
   }
   setBusy(true);
@@ -333,10 +333,10 @@ async function setAssistantProvider(provider,enabled,pipeline,assistant) {
       })}));
     }
     toast(enabled?(provider==='openai-compatible'?'Local LLM enabled':'On Device Voice Assistant enabled'):'Voice assistant disabled');
-    await integrationsPage();
+    await assistantPage();
   } catch(error) {
     toast(error.message,true);
-    await integrationsPage();
+    await assistantPage();
   } finally {
     setBusy(false);
   }
@@ -485,47 +485,25 @@ function bindHomeAssistantSetup() {
 
 const HIDDEN_INTEGRATIONS=new Set(['mqtt']);
 
-async function integrationsPage() {
+/* Voice assistant providers. Home Assistant is switched on and set up on the Integrations page. */
+async function assistantPage() {
   const generation=state.renderGeneration,page=state.page;
-  const [d,a,pipeline,live,homeAssistant]=await Promise.all([
+  const [d,a,pipeline,live]=await Promise.all([
     api('/integrations'),
     api('/assistant').catch(error=>({unsupported:error.message})),
     api('/voice-pipeline').catch(()=>({mode:'local',stt:{},tts:{}})),
-    api('/live').catch(error=>({unsupported:error.message})),
-    api('/home-assistant').catch(()=>({}))
+    api('/live').catch(error=>({unsupported:error.message}))
   ]);
   if(generation!==state.renderGeneration||page!==state.page)return;
   clearTimeout(state.timer);
-  /*
-   * integrationBlurb/integrationStatus come from app.js, which loads first.
-   * An integration the image was built without reports installed:false; it is
-   * listed so the absence is visible, but renders no toggle or save button --
-   * enabling it could only ever fail. The handler loop below skips those rows.
-   */
-  /*
-   * MQTT is listed by the API but the image has no MQTT client, so its switch
-   * stored a setting nothing read (#369). Keep it off the page until a client
-   * ships; the API entry stays so existing callers are unaffected.
-   */
-  const shown=d.items.filter(x=>!HIDDEN_INTEGRATIONS.has(x.id));
   const homeAssistantEnabled=d.items.some(x=>x.id==='home-assistant'&&x.enabled);
   const homeAssistantState=homeAssistantVoiceStatus(homeAssistantEnabled,pipeline);
-  const transitionError=pipeline?.restart?.error
-    ?`<p class="notice" role="alert">Voice pipeline error: ${esc(pipeline.restart.error)}</p>`:'';
-  const integrations=shown.map(x=>collapsiblePanel(x.name,
-    `<p class="muted">${integrationBlurb(x)}</p>
-    ${x.installed===false?'':toggle('Enabled',x.enabled,'int-'+x.id,x.forced)}
-    <div class="status-line"><span class="status-dot ${x.id==='home-assistant'?(homeAssistantState.okay?'ok':''):(x.enabled?'ok':'')}"></span><span>${esc(x.id==='home-assistant'&&x.installed!==false?homeAssistantState.status:integrationStatus(x))}</span></div>
-    ${x.id==='home-assistant'?transitionError:''}
-    ${x.id==='sendspin'&&x.enabled&&x.installed!==false?'<div id="sendspin-detail" aria-live="polite"><p class="muted">Checking the player\u2026</p></div>':''}
-    ${x.installed===false?'':saveButton('save-int-'+x.id)}`
-  )).join('');
 
   if(homeAssistantEnabled) {
     content.innerHTML=`<div class="integration-grid">
-      <section class="panel setting-panel voice-assistants wide"><h3>Voice Assistants</h3>${collapsiblePanel(homeAssistantState.okay?'Managed by Home Assistant':'Home Assistant voice',`<div class="assistant-heading"><div><span class="source-pill">Integration</span><h4>Home Assistant</h4><p class="muted">${homeAssistantState.okay?'Voice is handled by Home Assistant over the encrypted ESPHome connection (TCP 6053).':'Home Assistant is selected for voice using the encrypted ESPHome connection (TCP 6053).'} Your Local and Custom settings are kept for when you disable Home Assistant. The on-device assistant (Local LLM and ChatGPT) controls stay hidden while the Home Assistant integration is enabled. Disable it on this page to use the on-device assistant.</p></div><div class="assistant-state"><span class="status-dot ${homeAssistantState.okay?'ok':''}"></span>${esc(homeAssistantState.status)}</div></div>${homeAssistantSetupPanel(homeAssistant,homeAssistantState.okay)}`,'assistant-mode',!homeAssistantState.okay)}</section>
-      ${integrations}
+      <section class="panel setting-panel voice-assistants wide"><h3>Voice Assistants</h3>${collapsiblePanel(homeAssistantState.okay?'Managed by Home Assistant':'Home Assistant voice',`<div class="assistant-heading"><div><span class="source-pill">Integration</span><h4>Home Assistant</h4><p class="muted">${homeAssistantState.okay?'Voice is handled by Home Assistant over the encrypted ESPHome connection (TCP 6053).':'Home Assistant is selected for voice using the encrypted ESPHome connection (TCP 6053).'}</p>${more(`Your Local and Custom settings are kept for when you disable Home Assistant. The on-device assistant (Local LLM and ChatGPT) controls stay hidden while the Home Assistant integration is enabled. Disable it on the Integrations page to use the on-device assistant.`)}</div><div class="assistant-state"><span class="status-dot ${homeAssistantState.okay?'ok':''}"></span>${esc(homeAssistantState.status)}</div></div><div class="button-row">${action('Open Integrations','assistant-open-integrations')}</div>`,'assistant-mode',!homeAssistantState.okay)}</section>
     </div>`;
+    $('#assistant-open-integrations').onclick=()=>showPage('Integrations');
   } else if(a.unsupported) {
     const liveEnabled=!live.unsupported&&Boolean(live.enabled);
     const livePanel=!gptLiveUiEnabled()?'':assistantProviderPanel({
@@ -542,7 +520,6 @@ async function integrationsPage() {
     });
     content.innerHTML=`<div class="integration-grid">
       <section class="panel setting-panel voice-assistants wide"><h3>Voice Assistants</h3>${unsupported(a.unsupported)}${livePanel}</section>
-      ${integrations}
     </div>`;
     bindLiveToggle('#use-live-provider',null);
   } else {
@@ -598,8 +575,6 @@ async function integrationsPage() {
     });
     content.innerHTML=`<div class="integration-grid">
       <section class="panel setting-panel voice-assistants wide"><h3>Voice Assistants</h3>${localPanel}${devicePanel}${livePanel}</section>
-      ${weatherCard(a)}
-      ${integrations}
     </div>`;
 
     bindProviderToggle('#use-local-provider','openai-compatible',pipeline);
@@ -608,7 +583,6 @@ async function integrationsPage() {
     bindChatgptSignIn('assistant',a);
     if(gptLiveUiEnabled()&&!live.unsupported)bindChatgptSignIn('live',a);
     scheduleChatgptAuthPoll(a);
-    bindHomeLocation(a);
 
     bindDirty(['#local-base-url','#local-model','#local-clock-format','#local-prompt','#local-api-key','#stt-wyoming-uri','#stt-model','#tts-wyoming-uri','#tts-voice'],'#save-local-assistant');
     $('#save-local-assistant').onclick=async()=>{
@@ -640,7 +614,7 @@ async function integrationsPage() {
       } catch(error) {
         toast(error.message,true);
       } finally {
-        setBusy(false); try{ await integrationsPage(); }catch(error){ toast(error.message,true); }
+        setBusy(false); try{ await assistantPage(); }catch(error){ toast(error.message,true); }
       }
     };
     if($('#local-test'))$('#local-test').onclick=()=>post('/assistant/respond',{text:$('#local-test-text').value},'Test response queued');
@@ -658,7 +632,52 @@ async function integrationsPage() {
       if($('#assistant-test'))$('#assistant-test').onclick=()=>post('/assistant/respond',{text:$('#assistant-test-text').value},'Test response queued');
     }
   }
+}
 
+async function integrationsPage() {
+  const generation=state.renderGeneration,page=state.page;
+  const [d,a,pipeline,homeAssistant]=await Promise.all([
+    api('/integrations'),
+    api('/assistant').catch(error=>({unsupported:error.message})),
+    api('/voice-pipeline').catch(()=>({mode:'local',stt:{},tts:{}})),
+    api('/home-assistant').catch(()=>({}))
+  ]);
+  if(generation!==state.renderGeneration||page!==state.page)return;
+  clearTimeout(state.timer);
+  /*
+   * integrationBlurb/integrationStatus come from app.js, which loads first.
+   * An integration the image was built without reports installed:false; it is
+   * listed so the absence is visible, but renders no toggle or save button --
+   * enabling it could only ever fail. The handler loop below skips those rows.
+   */
+  /*
+   * MQTT is listed by the API but the image has no MQTT client, so its switch
+   * stored a setting nothing read (#369). Keep it off the page until a client
+   * ships; the API entry stays so existing callers are unaffected.
+   */
+  const shown=d.items.filter(x=>!HIDDEN_INTEGRATIONS.has(x.id));
+  const homeAssistantEnabled=d.items.some(x=>x.id==='home-assistant'&&x.enabled);
+  const homeAssistantState=homeAssistantVoiceStatus(homeAssistantEnabled,pipeline);
+  const transitionError=pipeline?.restart?.error
+    ?`<p class="notice" role="alert">Voice pipeline error: ${esc(pipeline.restart.error)}</p>`:'';
+  const integrations=shown.map(x=>collapsiblePanel(x.name,
+    `<p class="muted">${integrationBlurb(x)}</p>
+    ${x.installed===false?'':toggle('Enabled',x.enabled,'int-'+x.id,x.forced)}
+    <div class="status-line"><span class="status-dot ${x.id==='home-assistant'?(homeAssistantState.okay?'ok':''):(x.enabled?'ok':'')}"></span><span>${esc(x.id==='home-assistant'&&x.installed!==false?homeAssistantState.status:integrationStatus(x))}</span></div>
+    ${x.id==='home-assistant'?transitionError:''}
+    ${x.id==='sendspin'&&x.enabled&&x.installed!==false?'<div id="sendspin-detail" aria-live="polite"><p class="muted">Checking the player\u2026</p></div>':''}
+    ${x.installed===false?'':saveButton('save-int-'+x.id)}
+    ${x.id==='home-assistant'&&homeAssistantEnabled?homeAssistantSetupPanel(homeAssistant,homeAssistantState.okay):''}`,
+    /* The key and address are needed until Home Assistant has connected. */
+    '',x.id==='home-assistant'&&homeAssistantEnabled&&!homeAssistantState.okay
+  )).join('');
+
+  /* While Home Assistant runs the voice, integrationsExtras() adds the location card. */
+  content.innerHTML=`<div class="integration-grid">
+      ${homeAssistantEnabled?'':weatherCard(a)}
+      ${integrations}
+    </div>`;
+  if(!homeAssistantEnabled)bindHomeLocation(a);
   if(homeAssistantEnabled){bindHomeAssistantSetup();bindProvenanceCopy();}
   shown.forEach(x=>{
     const save=$('#save-int-'+x.id);

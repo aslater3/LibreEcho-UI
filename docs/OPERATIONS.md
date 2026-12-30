@@ -49,7 +49,7 @@ http://127.0.0.1:8080          # Local only (default)
 
 ### ChatGPT subscription voice setup
 
-1. Open **Integrations → Voice assistant**.
+1. Open **Assistant**.
 2. Select **Connect ChatGPT**.
 3. Open the displayed verification URL on a trusted browser and enter the
    device code.
