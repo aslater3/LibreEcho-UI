@@ -21,7 +21,7 @@ concurrency:
 jobs:
   source_checks:
     name: Full source checks
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Allow for slow package mirrors and the separate Home Assistant checks.
     timeout-minutes: 60
     env:
