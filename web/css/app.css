@@ -252,6 +252,14 @@ html[data-sidebar="collapsed"] #nav{padding-right:0;justify-content:start}
 html[data-sidebar="collapsed"] .nav-item{position:relative;width:49px;padding:13px 0;justify-content:center}
 html[data-sidebar="collapsed"] .nav-item>span,html[data-sidebar="collapsed"] .github-card>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 html[data-sidebar="collapsed"] .side-bottom .sidebar-device{display:none}
+/* The status card keeps its state dot, and an arrow in place of the "Update available" label. */
+html[data-sidebar="collapsed"] .status-card{padding:14px 0;display:grid;justify-items:center;gap:10px}
+html[data-sidebar="collapsed"] .status-card p,html[data-sidebar="collapsed"] .status-card .online span:nth-child(2){display:none}
+html[data-sidebar="collapsed"] .status-card .online{font-size:0}
+html[data-sidebar="collapsed"] .status-card .online span:first-child{margin:0}
+html[data-sidebar="collapsed"] .version-line:has(.update-available[hidden]){display:none}
+html[data-sidebar="collapsed"] .status-card .update-available:not([hidden]){width:28px;height:26px;padding:0;font-size:0}
+html[data-sidebar="collapsed"] .update-available:before{content:"\2191";font-size:15px}
 html[data-sidebar="collapsed"] .github-card{position:relative;padding:11px 0;justify-content:center}
 }
 body:not(.light) #nav{scrollbar-color:#3d5568 transparent}
