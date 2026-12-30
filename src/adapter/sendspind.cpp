@@ -329,6 +329,11 @@ int run_companion(const Options& opts) {
 
     ::sendspin::SendspinClientConfig cfg;
     cfg.name = opts.name;
+    // Refresh each speaker's clock estimate more often. The SDK derives its
+    // disconnect timeout from the burst interval unless explicitly pinned;
+    // keep the original 60 s tolerance for a temporarily quiet connection.
+    cfg.time_burst_interval_ms = 2000;
+    cfg.liveness_timeout_ms = 60000;
     cfg.server_port = static_cast<uint16_t>(opts.port);
     // The owner's setting, as applied at start. Absent means the SDK default (off).
     const bool unpaired_on = opts.unpaired_access == 1 || opts.dev_allow_unpaired;

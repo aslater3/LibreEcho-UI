@@ -2367,7 +2367,8 @@ static int button_action_valid(const char *action)
 /* A long press takes any action, or "same": no separate long press (#372). */
 static int button_action_long_valid(const char *action)
 {
-    return action && (button_action_valid(action) || !strcmp(action, "same"));
+    return action && (button_action_valid(action) || !strcmp(action, "same") ||
+                      !strcmp(action, "bluetooth_pairing"));
 }
 /* Import: the eq keys are optional (older exports have none); present ones must be valid. */
 static int eq_import_parse(const char*j,size_t n,struct eq_request*e){static const char*const keys[LE_EQ_BANDS]={"eq_bass","eq_low_mid","eq_high_mid","eq_treble"};long long boost=0;int i,found;memset(e,0,sizeof(*e));for(i=0;i<LE_EQ_BANDS;i++){found=le_eq_find_number(j,n,keys[i],&e->halves[i]);if(found<0)return -1;e->has_band[i]=found;}found=json_get_string(j,"eq_preset",e->preset,sizeof(e->preset));if(found<0||(found>0&&le_eq_preset_index(e->preset)<0))return -1;e->has_preset=found>0;found=json_get_int64_top_level(j,"boost_db",&boost);if(found<0||(found>0&&(boost<0||boost>6||!le_boost_valid((int)boost))))return -1;e->has_boost=found>0;e->boost_db=(int)boost;return 0;}

@@ -157,7 +157,9 @@ let led = {
   profiles: {},
   night: { enabled: false, active: false, start_minute: 1320, end_minute: 420 }
 };
-let lastPut = null;
+let lastPut = null, lastButtonsPut = null;
+let buttons = {short_press:"Start listening",long_press:"Open pairing mode",hardware_mute:false,
+  action:"sound",action_long:"same",action_brightness:70,mute_brightness:60,tones:true};
 globalThis.api = async (path, options = {}) => {
   if (path === '/led' && options.method === 'PUT') {
     lastPut = JSON.parse(options.body);
@@ -165,10 +167,12 @@ globalThis.api = async (path, options = {}) => {
     return led;
   }
   if (path === '/led') return led;
-  if (path === '/buttons') return {
-    short_press: 'Start listening', long_press: 'Open pairing mode', hardware_mute: false,
-    action: 'sound', action_brightness: 70, mute_brightness: 60, tones: true
-  };
+  if (path === '/buttons' && options.method === 'PUT') {
+    lastButtonsPut = JSON.parse(options.body);
+    buttons = {...buttons,...lastButtonsPut};
+    return buttons;
+  }
+  if (path === '/buttons') return buttons;
   throw new Error(`unexpected API path ${path}`);
 };
 
@@ -210,7 +214,25 @@ async function main() {
   await document.querySelector('#save-led').onclick();
   assert.equal(lastPut.listening_direction, true, 'Save sends the direction ring setting');
 
-  console.log('led brightness gate: ok');
+  await new Promise(resolve => setImmediate(resolve)); /* finish prior save/render */
+  /* #459: only the long-press picker offers pairing, defaults unchanged;
+     Save round-trips the machine value and preserves the short action. */
+  await globalThis.ledPage();
+  const pickerHtml = id => content.html.match(new RegExp(`<select[^>]*id="${id}"[^>]*>(.*?)</select>`, "s"))[1];
+  assert(!pickerHtml('action-behaviour').includes('Start Bluetooth pairing'));
+  assert(pickerHtml('action-long').includes('Start Bluetooth pairing'));
+  assert(pickerHtml('action-long').includes('selected>Same as a short press'));
+  document.querySelector('#action-behaviour').value = 'Play a sound';
+  const longPress = document.querySelector('#action-long');
+  longPress.value = 'Start Bluetooth pairing';
+  longPress.dispatchEvent({type:'input'});
+  assert.equal(document.querySelector('#save-buttons').disabled, false);
+  await document.querySelector('#save-buttons').onclick();
+  assert.equal(lastButtonsPut.action, 'sound');
+  assert.equal(lastButtonsPut.action_long, 'bluetooth_pairing');
+  await globalThis.ledPage();
+  assert(pickerHtml('action-long').includes('selected>Start Bluetooth pairing'));
+  console.log('led brightness gate and Bluetooth pairing button: ok');
 }
 
 main().catch(error => { console.error(error); process.exit(1); });
