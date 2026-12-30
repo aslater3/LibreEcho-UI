@@ -39,8 +39,10 @@
   if(prefs.color_mode==='light'||prefs.color_mode==='dark'){applyMode(prefs.color_mode);store('libreecho-theme',prefs.color_mode)}
  };
  applyTheme(hint('libreecho-ui-theme')||'classic');
- /* Collapsed sidebar: a per-browser choice, set before first paint so the page does not jump. */
- if(hint('libreecho-sidebar')==='collapsed'&&root&&root.setAttribute)root.setAttribute('data-sidebar','collapsed');
+ /* Collapsed sidebar: this browser's saved choice, else the window width (same query as app.js). Set before
+    first paint so the page does not jump. */
+ var sidebar=hint('libreecho-sidebar'),narrow=window.matchMedia&&window.matchMedia('(min-width:761px) and (max-width:1100px)').matches;
+ if((sidebar==='collapsed'||(sidebar!=='expanded'&&narrow))&&root&&root.setAttribute)root.setAttribute('data-sidebar','collapsed');
  if(document.addEventListener)document.addEventListener('DOMContentLoaded',setThemeColor);
  if(window.fetch)fetch('/api/v1/config',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(body){
   if(body&&body.ok&&body.data)window.leApplyAppearance(body.data);

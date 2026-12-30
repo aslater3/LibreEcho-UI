@@ -22,7 +22,10 @@ function storage(initial = {}) {
     const m = new Map(Object.entries(initial));
     return { getItem: k => m.has(k) ? m.get(k) : null, setItem: (k, v) => m.set(k, String(v)), removeItem: k => m.delete(k) };
 }
-function browser(saved) {
+const QUERY = '(min-width:761px) and (max-width:1100px)';
+function browser(saved, narrow = false) {
+    const media = { matches: narrow, listeners: [], addEventListener(type, f) { if (type === 'change') this.listeners.push(f); },
+        resize(matches) { this.matches = matches; this.listeners.forEach(f => f()); } };
     const nodes = new Map(), root = element();
     const node = s => { if (!nodes.has(s)) nodes.set(s, element()); return nodes.get(s); };
     /* Clearing innerHTML in renderNav() empties the real menu; mirror that here. */
@@ -33,9 +36,10 @@ function browser(saved) {
         location: { pathname: '/', hash: '', host: 'fake-device', replace() {} }, history: { pushState() {}, replaceState() {} },
         setTimeout: () => 0, clearTimeout() {}, confirm: () => false, prompt: () => '',
         fetch: () => Promise.reject(new Error('fetch intentionally unavailable')) };
-    context.window = { addEventListener() {}, fetch: null };
+    context.window = { addEventListener() {}, fetch: null,
+        matchMedia: q => { assert.strictEqual(q, QUERY, 'app.js and theme.js use the same width range'); return media; } };
     vm.createContext(context);
-    return { context, root, node, run: f => vm.runInContext(fs.readFileSync(f, 'utf8'), context, { filename: f }) };
+    return { context, root, node, media, run: f => vm.runInContext(fs.readFileSync(f, 'utf8'), context, { filename: f }) };
 }
 
 /* Expanded by default; the button collapses and expands, and saves the choice. */
@@ -67,11 +71,28 @@ vm.runInContext('renderNav()', again.context);
 assert.strictEqual(again.node('#sidebar-toggle').getAttribute('aria-label'), 'Expand sidebar');
 assert(again.node('#nav').children.every(i => i.title), 'a saved collapsed menu has titles');
 
-/* theme.js runs in <head>, so a saved choice applies before first paint. */
-for (const [saved, expected] of [['collapsed', 'collapsed'], ['expanded', null], ['junk', null]]) {
-    const early = browser({ 'libreecho-sidebar': saved });
+/* Without a saved choice the sidebar follows the window; using the button ends that. */
+const auto = browser({}, true), shown = () => auto.root.getAttribute('data-sidebar');
+auto.run('web/js/app.js');
+vm.runInContext('renderNav()', auto.context);
+assert.strictEqual(shown(), 'collapsed', 'a narrow window starts collapsed');
+assert.strictEqual(auto.context.localStorage.getItem('libreecho-sidebar'), null, 'automatic collapsing is not saved as a choice');
+auto.media.resize(false);
+assert.strictEqual(shown(), null, 'a wider window expands again');
+auto.media.resize(true);
+assert.strictEqual(shown(), 'collapsed');
+auto.node('#sidebar-toggle').onclick();
+assert.strictEqual(shown(), null, 'the button expands a narrow window');
+auto.media.resize(false);
+auto.media.resize(true);
+assert.strictEqual(shown(), null, 'the choice survives resizing');
+
+/* theme.js runs in <head>, so the state is right before first paint. */
+for (const [saved, narrow, expected] of [['collapsed', false, 'collapsed'], ['collapsed', true, 'collapsed'], ['expanded', false, null],
+    ['expanded', true, null], ['junk', false, null], [undefined, false, null], [undefined, true, 'collapsed']]) {
+    const early = browser(saved === undefined ? {} : { 'libreecho-sidebar': saved }, narrow);
     early.run('web/js/theme.js');
-    assert.strictEqual(early.root.getAttribute('data-sidebar'), expected, `saved choice "${saved}"`);
+    assert.strictEqual(early.root.getAttribute('data-sidebar'), expected, `saved choice "${saved}", narrow ${narrow}`);
 }
 
 /* Without labels a shared icon would be ambiguous, and a missing one invisible. */

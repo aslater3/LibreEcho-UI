@@ -189,8 +189,11 @@ function networkLabel(n){return n.ssid?`${n.state} · ${n.ssid}`:n.state}
 function navItems(){return items.filter(([name])=>name!=='Simulation'||state.features.simulation)}
 function renderNav(){nav.innerHTML='';navItems().forEach(([name,icon])=>{const b=document.createElement('button');b.className='nav-item'+(name===state.page?' active':'');b.dataset.page=name;b.innerHTML=`<svg><use href="#${icon}"></use></svg><span>${tr('nav.'+name,name)}</span>`;b.onclick=()=>showPage(name);nav.appendChild(b)});applySidebar()}
 /* Collapsed sidebar: icons only, on screens wide enough for a fixed sidebar. The labels stay in the
-   DOM for screen readers; titles show them on hover. The choice belongs to this browser. */
-function sidebarCollapsed(){return localStorage.getItem('libreecho-sidebar')==='collapsed'}
+   DOM for screen readers; titles show them on hover. Until the button is used the window width decides
+   (same query as theme.js); after that the choice belongs to this browser. */
+const sidebarNarrow=window.matchMedia?window.matchMedia('(min-width:761px) and (max-width:1100px)'):null;
+function sidebarCollapsed(){const saved=localStorage.getItem('libreecho-sidebar');return saved==='collapsed'||(saved!=='expanded'&&!!sidebarNarrow&&sidebarNarrow.matches)}
+if(sidebarNarrow&&sidebarNarrow.addEventListener)sidebarNarrow.addEventListener('change',()=>applySidebar());
 let sidebarShown=false;/* the collapsed state last applied; index.html starts expanded */
 function applySidebar(){const collapsed=sidebarCollapsed(),button=$('#sidebar-toggle'),key=collapsed?'sidebar.expand':'sidebar.collapse',label=tr(key,collapsed?'Expand sidebar':'Collapse sidebar');
  if(collapsed!==sidebarShown){sidebarShown=collapsed;const root=document.documentElement;if(collapsed)root.setAttribute('data-sidebar','collapsed');else root.removeAttribute('data-sidebar');button.setAttribute('data-i18n-aria',key);button.setAttribute('aria-label',label)}
