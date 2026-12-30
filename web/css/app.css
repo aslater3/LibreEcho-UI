@@ -236,3 +236,5 @@ body.light{--bg:#edf3f6;--bg2:#f7fafc;--panel:#fff;--panel2:#f4f8fa;--line:#c8d5
 .news-item a{color:var(--text);font-weight:700}
 /* Owner equaliser card (Audio page). */
 .eq-bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:4px 18px;margin:6px 0}.eq-band>span{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px}.eq-band output{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--text)}.eq-band input{padding:0;accent-color:#50d477}
+/* Longer explanations stay closed until asked for. */
+.help{margin:6px 0 10px}.help>summary{display:inline-flex;align-items:center;gap:6px;padding:6px 0;color:var(--muted);font-size:13px;cursor:pointer;list-style:none}.help>summary::-webkit-details-marker{display:none}.help>summary:before{content:"›";font-size:16px;line-height:1;transition:transform .15s}.help[open]>summary:before{transform:rotate(90deg)}.help>summary:hover{text-decoration:underline}.help>summary:focus-visible{outline:3px solid #75c9ff;outline-offset:3px}.help>p{margin:2px 0 8px;padding-left:14px}

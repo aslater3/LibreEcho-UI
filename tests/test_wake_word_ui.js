@@ -11,7 +11,7 @@ async function check(word,enabled=true){
  const reported={wake_word:word,enabled,sensitivity:60,model_status:'loaded',cooldown_ms:2000};
  const context={state:{renderGeneration:1,page:'Wake Word'},content,esc,
   api:async path=>{assert.equal(path,'/wake-word');return reported},
-  panel:(title,body)=>`<section>${title}${body}</section>`,
+  panel:(title,body)=>`<section>${title}${body}</section>`,more:(...parts)=>parts.join(''),
   select:()=>{throw Error('No unsupported model selector may be rendered')},
   range:()=>'<input id="sensitivity">',saveButton:()=>'<button id="save-wake">Save</button>',
   action:()=>'<button id="wake-test">Test</button>',bindRange:()=>{},

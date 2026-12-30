@@ -30,6 +30,7 @@ window.LeI18n.register('de', 'Deutsch', {
  'nav.About': 'Über',
  'nav.group.use': 'Bedienung',
  'nav.group.sound': 'Ton & Sprache',
+ 'common.more_info': 'Mehr Infos',
  'nav.group.device': 'Gerät',
  'nav.group.services': 'Dienste',
  'nav.group.admin': 'Verwaltung',

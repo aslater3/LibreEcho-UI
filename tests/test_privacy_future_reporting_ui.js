@@ -11,7 +11,7 @@ async function render(privacy){
   const data={'/privacy':privacy,'/assistant':{provider:'openai-codex',enabled:false},'/voice-pipeline':{mode:'local',stt:{},tts:{}},'/live':{enabled:false}};
   const context={content,state,$,console,bindDirty(){},setBusy:v=>{state.busy=v;},toast(){},
     esc:v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
-    panel:(title,body)=>title+body,select:()=>'',field:()=>'',saveButton:()=>'',
+    panel:(title,body)=>title+body,more:(...parts)=>parts.join(''),select:()=>'',field:()=>'',saveButton:()=>'',
     toggle:(label,on,id)=>`<label data-id="${id}" data-on="${on?1:0}">${label}</label>`,
     api:async(path,options)=>{if(options?.method==='PUT'){const body=JSON.parse(options.body);writes.push({path,body});data[path]={...data[path],...body};return data[path];}return data[path];}};
   vm.createContext(context);vm.runInContext(source,context,{filename:'privacy-ui.js'});

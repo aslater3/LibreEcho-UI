@@ -129,6 +129,21 @@ assert.strictEqual(target.filter(x => x.startsWith('# ')).length, Object.keys(gr
     for (const text of ['Update service is unavailable', 'id="power-reset"', 'id="power-bootloader"', 'id="restore"']) {
         assert(degraded.includes(text), `a failed update request keeps ${text}`);
     }
+    /* Long explanations are collapsed; warnings, consequences and live values are not. */
+    assert.strictEqual(app.run("more('One <b>two</b>','Three')"),
+        '<details class="help" data-help="One two"><summary>More info</summary><p class="muted">One <b>two</b></p><p class="muted">Three</p></details>');
+    app.run("openHelp.add('One two')");
+    assert(app.run("more('One <b>two</b>','Three')").includes('data-help="One two" open>'), 'a repaint keeps the block open');
+    app.run('openHelp.clear()');
+    const visible = html => html.replace(/<details class="help"[\s\S]*?<\/details>/g, '');
+    for (const [page, text] of [['Network', 'Enabling LAN access exposes the API'], ['Network', 'Changes apply on the next restart.'],
+        ['General', 'In use now:'], ['Diagnostics', 'secrets are redacted']]) {
+        assert(rendered[page].includes(text), `${page} has: ${text}`);
+        assert.strictEqual(visible(rendered[page]).includes(text), text !== 'secrets are redacted', `${page}: ${text}`);
+    }
+    for (const [page, html] of Object.entries(rendered)) {
+        assert(!html.includes('more(`') && !html.includes("more('"), `${page} renders its help blocks`);
+    }
     console.log('page structure: menu groups and Overview shortcuts: ok');
     process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });

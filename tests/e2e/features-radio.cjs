@@ -426,7 +426,10 @@ async function main() {
   await waitForPage(page, 'Simulation');
   await page.waitForSelector('#sim-history table', { timeout: 8000 });
 
-  const lastRun = await page.locator('.setting-panel', { has: page.getByRole('heading', { name: 'Last run' }) }).innerText();
+  const lastRunPanel = page.locator('.setting-panel', { has: page.getByRole('heading', { name: 'Last run' }) });
+  assert.match(await lastRunPanel.innerText(), /does not report end-of-speech to first audio, so it is not shown/, 'the missing measurement is stated without opening the help');
+  await lastRunPanel.locator('.help > summary').click();
+  const lastRun = await lastRunPanel.innerText();
   assert.match(lastRun, /Goal: under 1 s from the end of speech to the first audio out of the speaker/);
   assert.match(lastRun, /does not report end-of-speech to first audio, so it is not shown/);
   assert.match(lastRun, /stamped in whole seconds/);

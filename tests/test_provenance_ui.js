@@ -116,8 +116,8 @@ const html = provenancePanel({
     }
 });
 assert.strictEqual((html.match(/<tr>/g) || []).length, 8, 'component header/five rows plus authority header/one row');
-assert.strictEqual((html.match(/<details/g) || []).length, 7, 'five rows plus build identity and authority details');
-assert.strictEqual((html.match(/<summary/g) || []).length, 7, 'every native details control has a summary');
+assert.strictEqual((html.match(/<details(?! class="help")/g) || []).length, 7, 'five rows plus build identity and authority details');
+assert.strictEqual((html.match(/<summary/g) || []).length, 8, 'every native details control has a summary');
 assert(html.includes('class="data-table provenance-table"'));
 assert(html.includes('radar-puffin-v0.13.11'));
 assert(html.includes('Installed · Running · Candidate runtime present · Restart required · Installed'));
