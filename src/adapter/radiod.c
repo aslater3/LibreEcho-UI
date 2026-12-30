@@ -7,9 +7,7 @@
  * compressed stream, which is why this exists.
  *
  * Scope of this version, stated plainly rather than discovered later:
- *   - http:// only. https:// needs a TLS library (~300 KB trimmed) and is a
- *     separate, larger decision; requests for it are refused with a clear
- *     message rather than silently failing to connect.
+ *   - HTTP and HTTPS (when built with TLS), with bounded HTTP(S) redirects.
  *   - MP3, AAC (ADTS) and HLS. HLS is MPEG-TS carrying AAC-LC or HE-AAC v1
  *     (what BBC radio serves); fMP4, encrypted HLS and HE-AAC v2 are refused.
  *   - ICY (Shoutcast) stream metadata is read when the station sends it.
@@ -133,15 +131,12 @@ static int write_all(int fd, const void *data, size_t length)
     return 0;
 }
 
-/*
- * Split http://host[:port]/path. Rejects anything else, including https, so
- * the caller gets a reason instead of a connection that never succeeds.
- */
+/* Split a bounded HTTP(S) URL; refuse credentials and request injection. */
 static int split_url(const char *url, char *host, size_t host_size,
                      char *port, size_t port_size,
                      char *path, size_t path_size, int *is_https)
 {
-    const char *rest, *colon, *slash;
+    const char *rest, *colon, *slash, *p;
     size_t host_len;
     int secure = 0;
 
@@ -156,25 +151,39 @@ static int split_url(const char *url, char *host, size_t host_size,
     } else {
         return -1;
     }
-    slash = strchr(rest, '/');
-    colon = memchr(rest, ':', slash ? (size_t)(slash - rest) : strlen(rest));
-    host_len = colon ? (size_t)(colon - rest)
-                     : (slash ? (size_t)(slash - rest) : strlen(rest));
+    for (p = url; *p; ++p)
+        if ((unsigned char)*p <= 0x20 || (unsigned char)*p == 0x7f || *p == '\\')
+            return -1;
+    slash = rest + strcspn(rest, "/?#");
+    if (memchr(rest, '@', (size_t)(slash - rest)))
+        return -1;
+    colon = memchr(rest, ':', (size_t)(slash - rest));
+    host_len = colon ? (size_t)(colon - rest) : (size_t)(slash - rest);
     if (!host_len || host_len >= host_size)
         return -1;
     memcpy(host, rest, host_len);
     host[host_len] = '\0';
     if (colon) {
-        size_t n = slash ? (size_t)(slash - colon - 1) : strlen(colon + 1);
+        size_t n = (size_t)(slash - colon - 1);
+        unsigned long number = 0;
         if (!n || n >= port_size)
+            return -1;
+        for (p = colon + 1; p < slash; ++p) {
+            if (*p < '0' || *p > '9')
+                return -1;
+            number = number * 10 + (unsigned)(*p - '0');
+            if (number > 65535)
+                return -1;
+        }
+        if (!number)
             return -1;
         memcpy(port, colon + 1, n);
         port[n] = '\0';
     } else {
         snprintf(port, port_size, "%s", secure ? "443" : "80");
     }
-    if (snprintf(path, path_size, "%s", slash ? slash : "/")
-            >= (int)path_size)
+    if (snprintf(path, path_size, "%s%.*s", *slash == '/' ? "" : "/",
+                 (int)strcspn(slash, "#"), slash) >= (int)path_size)
         return -1;
     if (is_https)
         *is_https = secure;
@@ -434,7 +443,7 @@ static int header_value(const char *headers, const char *name,
             while (n && (value[n - 1] == ' ' || value[n - 1] == '\t'))
                 --n;
             if (n >= size)
-                n = size - 1;
+                return -1;                   /* never follow a truncated Location */
             memcpy(out, value, n);
             out[n] = '\0';
             return 0;
@@ -451,7 +460,7 @@ static int header_value(const char *headers, const char *name,
  * asked for now; a station that ignores it sends no icy-metaint and the reader
  * passes every byte straight through, exactly as before.
  */
-static char redirect_url[URL_MAX];      /* set by icy_open on an HLS 3xx */
+static char redirect_url[URL_MAX];      /* set by icy_open on a redirect */
 
 static int icy_open(struct icy_stream *st, int fd, const char *host,
                     const char *path, char *station, size_t station_size,
@@ -512,21 +521,14 @@ static int icy_open(struct icy_stream *st, int fd, const char *host,
             char location[URL_MAX];
             if (!strncmp(headers, "HTTP/", 5) &&
                 sscanf(headers, "%*[^ ] %d", &status) == 1) {
-                if (hls && status >= 300 && status < 400) {
+                if (status == 301 || status == 302 || status == 303 ||
+                    status == 307 || status == 308) {
                     redirect_url[0] = '\0';
-                    if (!header_value(headers, "location", location,
-                                      sizeof(location)))
-                        snprintf(redirect_url, sizeof(redirect_url), "%s",
-                                 location);
+                    if (header_value(headers, "location", location,
+                                     sizeof(location)) < 0 || !location[0])
+                        return -1;
+                    snprintf(redirect_url, sizeof(redirect_url), "%s", location);
                     return -2;           /* caller follows the redirect */
-                }
-                if (status >= 300 && status < 400) {
-                    if (!header_value(headers, "location", location,
-                                      sizeof(location)))
-                        le_log_warn("radiod: redirect rejected: %s", location);
-                    else
-                        le_log_warn("radiod: redirect response rejected");
-                    return -1;
                 }
                 if (status < 200 || status >= 300)
                     return -1;
@@ -669,7 +671,7 @@ static int write_bus(int bus, const short *pcm, int frames, int channels,
  * bus keeps the continuous-writer contract it has today.
  */
 #define HLS_PLAYLIST_MAX (64 * 1024)
-#define HLS_REDIRECTS 3
+#define HTTP_REDIRECTS 3
 #define HLS_STALL_REFRESHES 6
 #define HLS_SEGMENT_FAILS 5
 #define HLS_PIPE_BYTES (256 * 1024)
@@ -687,38 +689,109 @@ static void http_close(int fd)
         close(fd);
 }
 
-/*
- * GET url, following up to HLS_REDIRECTS redirects. On success the response
- * headers are consumed, the body is readable through icy_read(&stream) and the
- * socket is returned; cur receives the final URL (the base for relative refs).
- */
-static int hls_http_open(const char *url, char *cur, size_t cur_size)
+/* Resolve HTTP redirect references without treating another scheme as a path.
+ * Remove dot segments and fragments before loop comparison and transmission. */
+static int redirect_resolve(const char *base, const char *ref, char *out, size_t size)
 {
-    char host[HOST_MAX], port[16], path[PATH_MAX_LEN], station[TITLE_MAX];
-    char next[URL_MAX];
+    char tmp[URL_MAX], host[HOST_MAX], port[16], path[PATH_MAX_LEN];
+    const char *p, *end, *query;
+    size_t used, authority, marks[PATH_MAX_LEN], depth = 0;
+    int n;
+
+    if (!ref || !*ref)
+        return -1;
+    if (strchr(ref, ':') && strcspn(ref, ":") < strcspn(ref, "/?#") &&
+        strncmp(ref, "http://", 7) && strncmp(ref, "https://", 8))
+        return -1;
+    if (ref[0] == '?' || ref[0] == '#') {
+        size_t cut = strcspn(base, ref[0] == '?' ? "?#" : "#");
+        n = snprintf(tmp, sizeof(tmp), "%.*s%s", (int)cut, base, ref);
+        if (n < 0 || n >= (int)sizeof(tmp))
+            return -1;
+    } else if (le_hls_resolve(base, ref, tmp, sizeof(tmp)) < 0)
+        return -1;
+    tmp[strcspn(tmp, "#")] = '\0';
+    if (split_url(tmp, host, sizeof(host), port, sizeof(port), path,
+                  sizeof(path), NULL) < 0)
+        return -1;
+    authority = (!strncmp(tmp, "https://", 8) ? 8 : 7);
+    authority += strcspn(tmp + authority, "/?");
+    if (authority + strlen(path) >= size)
+        return -1;
+    memcpy(out, tmp, authority);
+    used = authority;
+    query = strchr(path, '?');
+    end = query ? query : path + strlen(path);
+    p = path;
+    while (p < end) {
+        const char *start = ++p;
+        size_t len;
+        while (p < end && *p != '/') ++p;
+        len = (size_t)(p - start);
+        if (len == 1 && start[0] == '.') {
+            if (p == end) out[used++] = '/';
+        } else if (len == 2 && start[0] == '.' && start[1] == '.') {
+            if (depth) used = marks[--depth];
+            if (p == end) out[used++] = '/';
+        } else {
+            marks[depth++] = used;
+            out[used++] = '/';
+            memcpy(out + used, start, len);
+            used += len;
+        }
+    }
+    if (used == authority) out[used++] = '/';
+    if (query) {
+        size_t len = strlen(query);
+        memcpy(out + used, query, len);
+        used += len;
+    }
+    out[used] = '\0';
+    return 0;
+}
+
+/* GET with at most three redirects, preserving the caller's ICY policy.
+ * Every failed/redirected socket (including TLS state) is closed here. */
+static int radio_http_open(const char *url, char *cur, size_t cur_size,
+                           char *station, size_t station_size, int hls)
+{
+    char host[HOST_MAX], port[16], path[PATH_MAX_LEN];
+    char next[URL_MAX], visited[HTTP_REDIRECTS + 1][URL_MAX];
     int hop;
 
-    snprintf(cur, cur_size, "%s", url);
-    for (hop = 0; hop <= HLS_REDIRECTS; ++hop) {
-        int secure = 0, net, rc;
+    if (redirect_resolve(url, url, cur, cur_size) < 0)
+        return -1;
+    for (hop = 0; hop <= HTTP_REDIRECTS; ++hop) {
+        int secure = 0, net, rc, i;
 
+        for (i = 0; i < hop; ++i)
+            if (!strcmp(cur, visited[i]))
+                return -1;
+        snprintf(visited[hop], sizeof(visited[hop]), "%s", cur);
         if (split_url(cur, host, sizeof(host), port, sizeof(port), path,
                       sizeof(path), &secure) < 0)
             return -1;
         net = connect_stream(host, port);
         if (net < 0)
             return -1;
-        rc = icy_open(&stream, net, host, path, station, sizeof(station),
-                      secure, 1);
+        rc = icy_open(&stream, net, host, path, station, station_size,
+                      secure, hls);
         if (rc == 0)
             return net;
         http_close(net);
-        if (rc != -2 || !redirect_url[0] ||
-            le_hls_resolve(cur, redirect_url, next, sizeof(next)) < 0)
+        if (rc != -2 || hop == HTTP_REDIRECTS ||
+            redirect_resolve(cur, redirect_url, next, sizeof(next)) < 0)
             return -1;
-        snprintf(cur, cur_size, "%s", next);
+        if (snprintf(cur, cur_size, "%s", next) >= (int)cur_size)
+            return -1;
     }
     return -1;
+}
+
+static int hls_http_open(const char *url, char *cur, size_t cur_size)
+{
+    char station[TITLE_MAX];
+    return radio_http_open(url, cur, cur_size, station, sizeof(station), 1);
 }
 
 /* Read a whole (small) body into buf; returns its length or -1. */
@@ -1165,7 +1238,7 @@ static int play_hls_stream(const char *url, const char *bus_path, long *played,
 static int play_stream(const char *url, const char *bus_path, long *played,
                        int *complete)
 {
-    char host[HOST_MAX], port[16], path[PATH_MAX_LEN], station[TITLE_MAX];
+    char cur[URL_MAX], station[TITLE_MAX];
     int net = -1, bus = -1, rc = -1;
     int is_ogg = 0;
 
@@ -1210,30 +1283,18 @@ static int play_stream(const char *url, const char *bus_path, long *played,
         stream.body_read = 0;
         publish_metadata('N', url);
     } else {
-        int secure = 0;
-
-        if (split_url(url, host, sizeof(host), port, sizeof(port),
-                      path, sizeof(path), &secure) < 0)
-            return -1;
-        net = connect_stream(host, port);
+        net = radio_http_open(url, cur, sizeof(cur), station, sizeof(station), 0);
         if (net < 0)
             return -1;
-        if (icy_open(&stream, net, host, path, station, sizeof(station),
-                     secure, 0) < 0)
-            goto done;
-        if (stream.playlist_type) {
-            /* An .m3u8 served from a URL that does not look like one. */
-            if (stream.tls) {
-                le_tls_close(stream.tls);
-                stream.tls = NULL;
-            }
-            close(net);
+        if (stream.playlist_type || is_hls_url(cur)) {
+            /* Relative HLS references use the final URL, not the redirector. */
+            http_close(net);
             net = -1;
-            return play_hls_stream(url, bus_path, played, complete);
+            return play_hls_stream(cur, bus_path, played, complete);
         }
-        if (secure)
-            le_log_info("radiod: %s over TLS (peer not verified: no CA store "
-                        "on this image)", host);
+        if (stream.tls)
+            le_log_info("radiod: stream over TLS (peer not verified: no CA store "
+                        "on this image)");
         if (station[0])
             publish_metadata('N', station);
     }
