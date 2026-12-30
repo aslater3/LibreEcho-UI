@@ -92,7 +92,7 @@ async function checkAudioMutation(page) {
   await save.click();
 
   await page.locator('#toast.show').waitFor({ state: 'visible', timeout: 5000 });
-  await selectPage(page, 'Device');
+  await selectPage(page, 'General');
   await selectPage(page, 'Audio');
 
   const persisted = page.locator('#content input[type="range"]').first();
@@ -165,7 +165,7 @@ async function checkFactoryResetFailure(page, status, message) {
     body: JSON.stringify({ ok: false, data: null,
       error: { code: 7, message } })
   }));
-  await selectPage(page, 'Device');
+  await selectPage(page, 'Updates & Backup');
   page.once('dialog', dialog => dialog.accept());
   await page.locator('#power-reset').click();
   await page.waitForFunction(expected =>
@@ -211,7 +211,7 @@ async function authenticatedStartupSuite(browser) {
         await waitForPage(page, 'Overview');
         await page.locator('.app-shell').waitFor({ state: 'visible', timeout: 5000 });
         assert.equal(await page.locator('body').evaluate(body => body.classList.contains('auth-pending')), false);
-        await selectPage(page, 'Device');
+        await selectPage(page, 'General');
       } else {
         await page.waitForFunction(() => location.pathname === '/login', null, { timeout: 5000 });
         await page.getByText('Sign in', { exact: true }).waitFor({ state: 'visible', timeout: 5000 });
@@ -243,8 +243,8 @@ async function desktopSuite(browser) {
   await checkPwa(context, page);
 
   const destinations = [
-    'Device', 'Users', 'Audio', 'Nursery', 'Wake Word', 'LED & Buttons',
-    'Network', 'Bluetooth', 'Privacy', 'Integrations', 'System', 'Logs', 'About'
+    'General', 'Users', 'Audio', 'Nursery', 'Wake Word', 'Assistant', 'LED & Buttons',
+    'Network', 'Bluetooth', 'Privacy', 'Integrations', 'Updates & Backup', 'Diagnostics', 'About'
   ];
   for (const destination of destinations) await selectPage(page, destination);
 

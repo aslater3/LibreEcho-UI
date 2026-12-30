@@ -1,4 +1,4 @@
-/* Contract and interaction checks for the About/System provenance presentation. */
+/* Contract and interaction checks for the About provenance presentation. */
 'use strict';
 const assert = require('assert');
 const fs = require('fs');
@@ -78,7 +78,6 @@ const context = {
 vm.createContext(context);
 const APP_SOURCE = fs.readFileSync('web/js/app.js', 'utf8');
 vm.runInContext(APP_SOURCE, context, { filename: 'app.js' });
-assert(APP_SOURCE.includes('provenancePanel(provenance)'), 'System uses the provenance presenter');
 assert(APP_SOURCE.includes('provenancePanel(p)'), 'About uses the provenance presenter');
 const provenancePanel = vm.runInContext('provenancePanel', context);
 const bindProvenanceCopy = vm.runInContext('bindProvenanceCopy', context);

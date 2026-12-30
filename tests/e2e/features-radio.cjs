@@ -80,8 +80,8 @@ async function main() {
     'Simulation must be hidden when the feature endpoint is unavailable');
   pass('endpoint unavailable: Simulation nav entry hidden, page still loads');
 
-  await page.locator('#nav').getByText('System', { exact: true }).click();
-  await waitForPage(page, 'System');
+  await page.locator('#nav').getByText('Diagnostics', { exact: true }).click();
+  await waitForPage(page, 'Diagnostics');
   const featuresPanel = page.locator('.setting-panel', { has: page.getByRole('heading', { name: 'Features' }) });
   await featuresPanel.waitFor({ timeout: 5000 });
   assert.match(await featuresPanel.innerText(), /Not supported/);
@@ -136,8 +136,8 @@ async function main() {
       body: JSON.stringify({ ok: true, data: backend.radio, error: null }) });
   });
 
-  await page.goto('/system');
-  await waitForPage(page, 'System');
+  await page.goto('/diagnostics');
+  await waitForPage(page, 'Diagnostics');
   assert.ok(!(await navNames(page)).includes('Simulation'), 'off by default keeps the entry hidden');
   assert.equal(await page.locator('#feature-simulation').isChecked(), false);
   assert.equal(await page.locator('#save-features').isDisabled(), true);
@@ -149,8 +149,8 @@ async function main() {
 
   await page.locator('#save-features').click();
   await page.waitForFunction(() => [...document.querySelectorAll('#nav .nav-item')].some(e => e.textContent.trim() === 'Simulation'), null, { timeout: 8000 });
-  /* The panel saves every feature it shows, so HTTPS rides along unchanged. */
-  assert.deepEqual(puts.features, [{ simulation: true, https: false }]);
+  /* HTTPS is saved on the Network page, so it is not sent from here. */
+  assert.deepEqual(puts.features, [{ simulation: true }]);
   pass('features on: PUT sent, Simulation entry appears without a reload');
 
   await page.locator('#nav').getByText('Simulation', { exact: true }).click();
@@ -162,13 +162,13 @@ async function main() {
   assert.equal(new URL(page.url()).pathname, '/simulation');
   pass('direct /simulation route works while the feature is on');
 
-  await page.goto('/system');
-  await waitForPage(page, 'System');
+  await page.goto('/diagnostics');
+  await waitForPage(page, 'Diagnostics');
   assert.equal(await page.locator('#feature-simulation').isChecked(), true);
   await flip(page.locator('#feature-simulation'));
   await page.locator('#save-features').click();
   await page.waitForFunction(() => ![...document.querySelectorAll('#nav .nav-item')].some(e => e.textContent.trim() === 'Simulation'), null, { timeout: 8000 });
-  assert.deepEqual(puts.features[1], { simulation: false, https: false });
+  assert.deepEqual(puts.features[1], { simulation: false });
   pass('features off again: Simulation entry disappears without a reload');
 
   // ---- Radio panel --------------------------------------------------------
@@ -280,8 +280,8 @@ async function main() {
   await page.route('**/api/v1/device', r => r.fulfill({ status: 200, contentType: 'application/json',
     body: JSON.stringify({ ok: true, data: deviceBody, error: null }) }));
 
-  await page.goto('/device');
-  await waitForPage(page, 'Device');
+  await page.goto('/diagnostics');
+  await waitForPage(page, 'Diagnostics');
   const hw = page.locator('.hardware-card');
   await hw.waitFor({ timeout: 5000 });
   const hwText = await hw.innerText();
@@ -295,27 +295,27 @@ async function main() {
   assert.match(hwText, /no compressed-audio decoder, so the device cannot play a stream URL by itself/);
   assert.match(hwText, /already decoded, over AirPlay 2 and Bluetooth A2DP/);
   assert.doesNotMatch(hwText, /undefined|\[object/);
-  pass('device: hardware and audio capability card renders every reported field');
+  pass('diagnostics: hardware and audio capability card renders every reported field');
 
   // an older daemon with no audio object at all, and a partial one
   deviceBody = { name: 'Kitchen LibreEcho', hostname: 'libreecho-dev', model: 'Amazon Echo (2nd generation)',
     serial: 'DEV-MOCK', os_version: 'LibreEcho OS', kernel: '6.1.178+', hardware_revision: 'MediaTek MT8163', backend: 'mock' };
-  await page.goto('/device');
-  await waitForPage(page, 'Device');
+  await page.goto('/diagnostics');
+  await waitForPage(page, 'Diagnostics');
   assert.match(await page.locator('.hardware-card').innerText(), /does not report audio capability/);
   assert.doesNotMatch(await page.locator('.hardware-card').innerText(), /undefined/);
-  pass('device: no audio object degrades to a plain explanation');
+  pass('diagnostics: no audio object degrades to a plain explanation');
 
   deviceBody = { name: 'x', hostname: 'y', model: 'Amazon Echo (2nd generation)', serial: 'S', os_version: 'o',
     kernel: '6.1.178+', hardware_revision: 'MediaTek MT8163', backend: 'mock',
     audio: { output: { rate_hz: 48000, buses: ['media'] } } };
-  await page.goto('/device');
-  await waitForPage(page, 'Device');
+  await page.goto('/diagnostics');
+  await waitForPage(page, 'Diagnostics');
   const partial = await page.locator('.hardware-card').innerText();
   assert.match(partial, /48 kHz/);
   assert.doesNotMatch(partial, /Capture/);
   assert.doesNotMatch(partial, /undefined|NaN/);
-  pass('device: a partial audio object renders only the fields that are present');
+  pass('diagnostics: a partial audio object renders only the fields that are present');
   await page.unroute('**/api/v1/device');
 
   // ---- Home location card -------------------------------------------------
@@ -332,17 +332,7 @@ async function main() {
   await home.waitFor({ timeout: 5000 });
   assert.equal(await home.count(), 1, 'exactly one home-location card');
   assert.match(await home.locator('summary h3').innerText(), /Home location & weather/);
-  /* Non-auth panels remain collapsed. The signed-out ChatGPT panel is the
-     exception: account setup must be reachable before activation (#272).
-     GPT-Live is deferred from 0.14 and its panel is not rendered. */
   assert.equal(await home.evaluate(el => el.open), false, 'the card starts collapsed');
-  const providerPanels = page.locator('.assistant-provider');
-  assert.equal(await providerPanels.count(), 2, 'Local LLM and ChatGPT provider panels render; deferred GPT-Live is hidden');
-  assert.deepEqual(await providerPanels.evaluateAll(els => els.map(el => el.open)), [false, true], 'only the signed-out ChatGPT account panel starts open');
-  assert.equal(await page.locator('#assistant-auth-start').isVisible(), true, 'Connect is visible before activation');
-  assert.equal(await page.locator('#use-device-provider').isDisabled(), true, 'ChatGPT cannot enable while signed out');
-  assert.equal(await page.locator('#use-live-provider').count(), 0, 'deferred GPT-Live toggle is not rendered');
-  assert.equal(await page.locator('#use-local-provider').isDisabled(), false, 'Local LLM is independent of ChatGPT sign-in');
   await home.locator('summary').click();
   assert.match(await home.innerText(), /Home address or place/);
   assert.match(await home.innerText(), /weather, local time and, in future, directions/);
@@ -357,11 +347,25 @@ async function main() {
   assert.match(await page.locator('#wx-lookup-note').innerText(), /look it up again/i);
   assert.deepEqual(
     await page.$$eval('.integration-grid > *', els => els.map(e => (e.querySelector('h3') || {}).textContent)),
-    ['Voice Assistants', 'Home location & weather', 'Home Assistant', 'Local REST API',
+    ['Home location & weather', 'Home Assistant', 'Local REST API',
      'Bluetooth audio', 'AirPlay 2', 'Spotify Connect', 'Sendspin (Music Assistant)', 'Internet radio'],
-    'the home location card sits directly under Voice Assistants, not buried at the bottom'
+    'the home location card comes first, not buried at the bottom'
   );
   pass('home location: retitled, expanded, labelled as an address, prefilled and dirty-tracked');
+
+  await page.goto('/assistant');
+  await waitForPage(page, 'Assistant');
+  /* Non-auth panels remain collapsed. The signed-out ChatGPT panel is the
+     exception: account setup must be reachable before activation (#272).
+     GPT-Live is deferred from 0.14 and its panel is not rendered. */
+  const providerPanels = page.locator('.assistant-provider');
+  assert.equal(await providerPanels.count(), 2, 'Local LLM and ChatGPT provider panels render; deferred GPT-Live is hidden');
+  assert.deepEqual(await providerPanels.evaluateAll(els => els.map(el => el.open)), [false, true], 'only the signed-out ChatGPT account panel starts open');
+  assert.equal(await page.locator('#assistant-auth-start').isVisible(), true, 'Connect is visible before activation');
+  assert.equal(await page.locator('#use-device-provider').isDisabled(), true, 'ChatGPT cannot enable while signed out');
+  assert.equal(await page.locator('#use-live-provider').count(), 0, 'deferred GPT-Live toggle is not rendered');
+  assert.equal(await page.locator('#use-local-provider').isDisabled(), false, 'Local LLM is independent of ChatGPT sign-in');
+  pass('assistant: provider panels are on their own page');
 
   await page.route('**/api/v1/light', route => route.fulfill({
     status: 200,
@@ -372,13 +376,13 @@ async function main() {
       driver: 'tsl2540', bus: 'i2c 1-0039'
     }, error: null })
   }));
-  await page.goto('/device');
-  await waitForPage(page, 'Device');
+  await page.goto('/led-buttons');
+  await waitForPage(page, 'LED & Buttons');
   assert.equal(await page.locator('.light-panel').count(), 1, 'ambient light panel renders');
   assert.equal(await page.locator('.light-panel').evaluate(el => el.parentElement.classList.contains('settings-grid')), true, 'ambient light panel is a settings-grid item');
   assert.doesNotMatch(await page.locator('.light-panel').evaluate(el => el.parentElement.className), /button-row/);
   assert.match(await page.locator('.light-panel').innerText(), /i2c 1-0039/);
-  pass('device: ambient light panel is outside the power-button row and reports its bus');
+  pass('lights: ambient light panel is outside the power-button row and reports its bus');
   await page.unroute('**/api/v1/light');
 
   const telemetryPage = await context.newPage();

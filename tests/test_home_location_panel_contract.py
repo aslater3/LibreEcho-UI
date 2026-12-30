@@ -7,7 +7,7 @@ from pathlib import Path
 source = Path("web/js/integrations-ui.js").read_text(encoding="utf-8")
 index = Path("web/index.html").read_text(encoding="utf-8")
 
-assert source.count("${weatherCard(a)}") == 1, "Integrations must render exactly one Home location card"
+assert source.count("weatherCard(a)") == 1, "Integrations must render exactly one Home location card"
 assert "function bindHomeLocation(a)" in source
 assert "bindHomeLocation(a);" in source
 for selector in ("#wx-provider", "#wx-location", "#wx-lat", "#wx-lon", "#save-wx"):
