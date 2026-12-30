@@ -133,6 +133,7 @@ struct context {
     const char *esphome_control;
     const char *wake_sock;       /* waked: "listen" starts a voice turn (#372) */
     const char *radio_sock;      /* radiod: pause/resume for play/pause */
+    const char *bluetooth_sock;  /* btd owns the bounded pairing window */
     /* Where press/long/double gestures are reported; NULL reports nothing. */
     const char *event_sock;
     struct button_gestures gestures;
@@ -945,6 +946,16 @@ static void run_action(struct context *ctx, const char *action,
         le_log_info("buttond: action button cancelled the voice request");
         return;
     }
+    if (!strcmp(action, "bluetooth_pairing")) {
+        /* Long-press opt-in only. Never power on a disabled controller. btd
+           owns both the ring and expiry, including if buttond restarts. */
+        if (!strcmp(which, "long press") &&
+            adapter_call_at(ctx->bluetooth_sock, "pairing_mode",
+                            "{\"enabled\":true,\"timeout_ms\":120000}",
+                            NULL, 0) == LE_ADAPTER_OK)
+            play_cue(ctx, CUE_LOW_HZ, CUE_HIGH_HZ, 120U);
+        return;
+    }
     if (!strcmp(action, "noise")) {
         (void)action_noise_toggle(ctx);
         action_flourish(ctx);
@@ -1556,6 +1567,9 @@ int main(int argc, char **argv)
     ctx.wake_sock = getenv("LE_WAKE_SOCK");
     if (!ctx.wake_sock || !ctx.wake_sock[0])
         ctx.wake_sock = LE_ADAPTER_WAKEWORD_SOCK;
+    ctx.bluetooth_sock = getenv("LE_BLUETOOTH_SOCK");
+    if (!ctx.bluetooth_sock || !ctx.bluetooth_sock[0])
+        ctx.bluetooth_sock = LE_ADAPTER_BLUETOOTH_SOCK;
     ctx.radio_sock = getenv("LE_RADIO_SOCK");
     if (!ctx.radio_sock || !ctx.radio_sock[0])
         ctx.radio_sock = LE_ADAPTER_RADIO_SOCK;

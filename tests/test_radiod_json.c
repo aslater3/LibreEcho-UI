@@ -68,6 +68,42 @@ int main(void)
         close(fds[1]);
     }
 
-    puts("radiod escaped URL parsing and status Opus capability: ok");
+    {
+        /* Product #494: URL safety and RFC3986 redirect reference forms. */
+        char resolved[URL_MAX], host[HOST_MAX], port[16], path[PATH_MAX_LEN];
+        const char *base = "https://station.example:8443/dir/start?old=1";
+        const char *refs[] = {"../live#track", "./live", "/a/../live",
+            "?new=2", "#same", "//cdn.example/live",
+            "http://cdn.example/live", "https://cdn.example?token=1",
+            "/dir/.", "/dir/..", "/../../live", "../../../live"};
+        const char *want[] = {"https://station.example:8443/live",
+            "https://station.example:8443/dir/live",
+            "https://station.example:8443/live",
+            "https://station.example:8443/dir/start?new=2",
+            "https://station.example:8443/dir/start?old=1",
+            "https://cdn.example/live", "http://cdn.example/live",
+            "https://cdn.example/?token=1", "https://station.example:8443/dir/",
+            "https://station.example:8443/", "https://station.example:8443/live",
+            "https://station.example:8443/live"};
+        const char *bad[] = {"", "file:///x", "ftp://host/x", "data:audio/x",
+            "http://user:password@host/x", "http:///x", "/bad\r\nInjected:x",
+            "/bad path", "/bad\\path", "http://host:0/x", "http://host:65536/x",
+            "http://host:service/x"};
+        size_t i;
+        for (i = 0; i < sizeof(refs) / sizeof(refs[0]); ++i) {
+            CHECK(redirect_resolve(base, refs[i], resolved, sizeof(resolved)) == 0);
+            CHECK(!strcmp(resolved, want[i]));
+        }
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+            CHECK(redirect_resolve(base, bad[i], resolved, sizeof(resolved)) < 0);
+        CHECK(redirect_resolve(base, "/live", resolved, 10) < 0);
+        CHECK(split_url("https://host:8443?token=1#ignored", host, sizeof(host),
+                        port, sizeof(port), path, sizeof(path), NULL) == 0);
+        CHECK(!strcmp(host, "host") && !strcmp(port, "8443"));
+        CHECK(!strcmp(path, "/?token=1"));
+        CHECK(header_value("Location: /too-long\r\n", "location", resolved, 4) < 0);
+    }
+
+    puts("radiod escaped URL parsing, redirect safety and status Opus capability: ok");
     return 0;
 }

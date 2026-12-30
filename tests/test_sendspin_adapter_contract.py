@@ -193,6 +193,11 @@ class AdapterCmakeContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.text = CMAKELISTS.read_text(encoding="utf-8")
 
+    def test_clock_refresh_preserves_connection_timeout(self) -> None:
+        player = (UI / "src/adapter/sendspind.cpp").read_text()
+        self.assertIn("cfg.time_burst_interval_ms = 2000;", player)
+        self.assertIn("cfg.liveness_timeout_ms = 60000;", player)
+
     def test_offline_only_no_network_fetch(self) -> None:
         self.assertIn("FETCHCONTENT_FULLY_DISCONNECTED ON", self.text)
         for override in ("ARDUINOJSON", "MICRO_FLAC", "IXWEBSOCKET", "NOISE_C"):
