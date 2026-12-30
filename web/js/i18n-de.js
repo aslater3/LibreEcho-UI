@@ -7,6 +7,8 @@ window.LeI18n.register('de', 'Deutsch', {
  'status.loading': 'Gerätestatus wird geladen…',
  'status.update_available': 'Update verfügbar',
  'sidebar.github': 'Auf GitHub ansehen',
+ 'sidebar.collapse': 'Seitenleiste einklappen',
+ 'sidebar.expand': 'Seitenleiste ausklappen',
  'header.reboot': 'Neu starten',
  'header.theme_aria': 'Farbschema umschalten',
  'header.menu_aria': 'Navigation umschalten',

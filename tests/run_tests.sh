@@ -247,6 +247,7 @@ node tests/test_smart_home_hub_ui.js shared
 node tests/test_smart_home_hub_ui.js lidar
 node tests/test_update_identity_ui.js
 node tests/test_device_name_ui.js
+node tests/test_sidebar_collapse_ui.js
 node tests/test_timezone_ui.js
 node tests/test_baby_monitor_ui.js
 node tests/test_peer_pairing_ui.js
