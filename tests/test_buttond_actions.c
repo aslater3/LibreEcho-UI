@@ -25,10 +25,10 @@ static char test_timer_path[256];
 #include <sys/un.h>
 #include <sys/wait.h>
 
-enum { MOCK_LED, MOCK_AUDIO, MOCK_WAKE, MOCK_RADIO, MOCK_TIMER, MOCK_COUNT };
-static const char *mock_names[MOCK_COUNT] = {"led", "audio", "wake", "radio", "timer"};
+enum { MOCK_LED, MOCK_AUDIO, MOCK_WAKE, MOCK_RADIO, MOCK_TIMER, MOCK_BT, MOCK_COUNT };
+static const char *mock_names[MOCK_COUNT] = {"led", "audio", "wake", "radio", "timer", "bt"};
 static pid_t mock_pids[MOCK_COUNT], fixture_owner;
-static char directory[] = "/tmp/libreecho-button-actions-XXXXXX";
+static char directory[96];
 static char sockets[MOCK_COUNT][256], logs[MOCK_COUNT][256];
 static int failures;
 
@@ -146,6 +146,7 @@ static void mock_daemon(int listen_fd, int kind)
             snprintf(response, sizeof(response), "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"snoozed\":0}}\n");
         else if (kind == MOCK_TIMER && strstr(request, "\"cmd\":\"dismiss_remote\""))
             snprintf(response, sizeof(response), "{\"v\":1,\"id\":1,\"ok\":true,\"data\":{\"dismissed\":%d}}\n", access(remote_flag, F_OK) == 0);
+        if (kind == MOCK_BT) ok = !muted; /* disabled/error response */
         if (!ok)
             snprintf(response, sizeof(response),
                      "{\"v\":1,\"id\":1,\"ok\":false,\"error\":\"no player\"}\n");
@@ -186,7 +187,10 @@ int main(void)
     int i;
 
     fixture_owner = getpid();
+    alarm(30);
     REQUIRE(atexit(cleanup) == 0);
+    REQUIRE(snprintf(directory, sizeof(directory), "%s/button-actions-XXXXXX",
+                     getenv("TMPDIR") ? getenv("TMPDIR") : ".") < (int)sizeof(directory));
     REQUIRE(mkdtemp(directory) != NULL);
     snprintf(state_path, sizeof(state_path), "%s/state", directory);
     snprintf(test_config_path, sizeof(test_config_path), "%s/config.json", directory);
@@ -209,6 +213,7 @@ int main(void)
     ctx.led_sock = sockets[MOCK_LED];
     ctx.wake_sock = sockets[MOCK_WAKE];
     ctx.radio_sock = sockets[MOCK_RADIO];
+    ctx.bluetooth_sock = sockets[MOCK_BT];
     ctx.volume = -1;
     ctx.muted = -1;
     ctx.indicated_mute = -1;
@@ -216,6 +221,49 @@ int main(void)
     ctx.action_brightness = 70;
     strcpy(ctx.action_sounds, "action-1,action-2");
     strcpy(ctx.action, "listen");
+    strcpy(ctx.action_long, "same");
+
+    /* Pairing is long-only, executes once while held, and never powers on. */
+    strcpy(ctx.action_long, "bluetooth_pairing");
+    action_key(&ctx, 1, 1000);
+    action_long_poll(&ctx, 1799);
+    CHECK(count_in(MOCK_BT, "pairing_mode") == 0);
+    action_key(&ctx, 0, 1799);
+    CHECK(count_in(MOCK_WAKE, "\"cmd\":\"listen\"") == 1);
+    truncate_logs();
+    action_key(&ctx, 1, 2000);
+    action_long_poll(&ctx, 2800);
+    action_long_poll(&ctx, 4000);
+    action_key(&ctx, 2, 4000);
+    action_key(&ctx, 0, 4001);
+    CHECK(count_in(MOCK_BT, "\"cmd\":\"pairing_mode\"") == 1);
+    CHECK(count_in(MOCK_BT, "\"timeout_ms\":120000") == 1);
+    CHECK(count_in(MOCK_BT, "\"cmd\":\"set_enabled\"") == 0);
+    CHECK(count_in(MOCK_AUDIO, "\"cmd\":\"cue\"") == 1);
+    CHECK(count_in(MOCK_AUDIO, "\"ms\":120") == 1);
+    CHECK(count_in(MOCK_WAKE, "\"cmd\":\"listen\"") == 0);
+    CHECK(count_in(MOCK_LED, "\"owner\":\"action\"") == 0);
+    truncate_logs();
+    ctx.tones = 0;
+    action_key(&ctx, 1, 5000); action_long_poll(&ctx, 5800); action_key(&ctx, 0, 5801);
+    CHECK(count_in(MOCK_BT, "pairing_mode") == 1);
+    CHECK(count_in(MOCK_AUDIO, "cue") == 0);
+    ctx.tones = 1;
+    truncate_logs();
+    write_state(1, 0, 0, 0); /* btd refuses while disabled */
+    action_key(&ctx, 1, 6000); action_long_poll(&ctx, 6800); action_key(&ctx, 0, 6801);
+    CHECK(count_in(MOCK_BT, "pairing_mode") == 1);
+    CHECK(count_in(MOCK_AUDIO, "cue") == 0);
+    CHECK(count_in(MOCK_LED, "pattern") == 0);
+    write_state(0, 0, 0, 0);
+    truncate_logs();
+    ctx.bluetooth_sock = NULL; /* unavailable daemon: no success cue */
+    run_action(&ctx, "bluetooth_pairing", "long press");
+    CHECK(count_in(MOCK_AUDIO, "cue") == 0);
+    ctx.bluetooth_sock = sockets[MOCK_BT];
+    run_action(&ctx, "disabled", "long press");
+    run_action(&ctx, "bluetooth_pairing", "press");
+    CHECK(count_in(MOCK_BT, "pairing_mode") == 0);
     strcpy(ctx.action_long, "same");
 
     /* Start listening: a press asks waked to start a turn, at once. */
