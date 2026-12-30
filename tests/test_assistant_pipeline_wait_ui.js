@@ -63,6 +63,8 @@ globalThis.api = async (path, opt = {}) => {
     if (path === '/integrations') return { items: [] };
     if (path === '/live') return { enabled: false };
     if (path === '/privacy') return {};
+    // The Sendspin card asks again after a failed look, which would mix with the polls below.
+    if (path === '/sendspin') return { state: 'waiting', connected: false };
     if (path === '/assistant' && method === 'GET') return assistant;
     if (path === '/voice-pipeline' && method === 'PUT') return restart('pending');
     if (path === '/voice-pipeline') return restart(pollStates.shift() || 'ready', pollStates.error);

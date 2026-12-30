@@ -129,5 +129,10 @@ window.LeI18n.register('en', 'English', {
  'bt.wall_clock.help': 'Shows the time and your timers, alarms and reminders on a paired Echo Wall Clock. Pair the clock while its light flashes amber.',
  'bt.wall_clock.resync': 'Re-set clock time',
  'bt.wall_clock.saved': 'Echo Wall Clock setting saved',
- 'bt.wall_clock.resyncing': 'The clock re-sets its hands (about 3 minutes)'
+ 'bt.wall_clock.resyncing': 'The clock re-sets its hands (about 3 minutes)',
+ 'sendspin.soft_sync': 'Playback sync',
+ 'sendspin.soft_sync.continuous': 'Continuous (recommended)',
+ 'sendspin.soft_sync.whole_frame': 'Low CPU',
+ 'sendspin.soft_sync.help': 'Applies once playback restarts. In a stereo pair, set both speakers the same.',
+ 'sendspin.soft_sync.saved': 'Playback sync setting saved'
 });

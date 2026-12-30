@@ -84,6 +84,12 @@ struct le_backend_ops {
     returns to the engine default. Appended last for the positional-init
     reason above; null reports unsupported. */
  int (*duck_percent)(struct le_backend*,int,int);
+ /* The Sendspin player's soft sync method. Appended last for the
+    positional-init reason above; null reports unsupported. */
+ int (*sendspin_set_soft_sync)(struct le_backend*,int);
+ /* Whether this image has the Sendspin player, without asking it. Appended last
+    for the positional-init reason above; null reports unsupported. */
+ int (*sendspin_installed)(struct le_backend*,int*);
 };
 struct le_backend { const struct le_backend_ops *ops; void *data; char mode[16]; };
 int le_mock_create(struct le_backend*,const char*,const char*,unsigned); int le_linux_create(struct le_backend*,const char*);
