@@ -870,6 +870,30 @@ async function caseSimulationLatencyAlias() {
     checkEqual(callsFor('/assistant/history', 'GET').length, 0, 'the Simulation history no longer reads the voice collection');
 }
 
+/* `internet` is a gateway ping, so a silent gateway is "not verified", not
+   "unavailable", and only an actually failed ping explains the firewall. */
+async function caseInternetNotVerified() {
+    const saved = Object.assign({}, NETWORK);
+    const render = async values => {
+        Object.assign(NETWORK, values);
+        resetDom(); state.page = 'Network'; state.renderGeneration++;
+        await networkPage(); clearTimers();
+        const shown = /<dt>Internet<\/dt><dd[^>]*>([^<]*)<\/dd>/.exec(content.innerHTML);
+        return [shown && shown[1], content.innerHTML.includes('id="internet-hint"')].join(' ');
+    };
+    const base = { state: 'connected', gateway: '192.0.2.1' };
+    try {
+        checkEqual(await render({ ...base, internet: true, gateway_reachable: true }), 'Reachable false', 'an answered ping is reachable without a hint');
+        checkEqual(await render({ ...base, internet: false, gateway_reachable: false }), 'Not verified true', 'a failed ping is not verified and explains ICMP');
+        checkEqual(await render({ ...base, internet: false, gateway_reachable: null }), 'Not verified false', 'a pending ping is not verified without a hint');
+        checkEqual(await render({ ...base, gateway: '', internet: false, gateway_reachable: false }), 'Unavailable false', 'no gateway stays unavailable');
+        checkEqual(await render({ ...base, state: 'disconnected', internet: false, gateway_reachable: null }), 'Unavailable false', 'no Wi-Fi stays unavailable');
+    } finally {
+        for (const key of Object.keys(NETWORK)) delete NETWORK[key];
+        Object.assign(NETWORK, saved);
+    }
+}
+
 async function caseNetworkRecovery() {
     resetDom(); resetCalls();
     state.page = 'Network'; state.renderGeneration++;
@@ -1137,6 +1161,7 @@ async function main() {
         ['recent voice Clear sends the CSRF header', caseVoiceClearSendsCsrf],
         ['recent voice stale collection race', caseRecentVoiceLoadRace],
         ['Simulation history uses the latency alias', caseSimulationLatencyAlias],
+        ['internet status not verified', caseInternetNotVerified],
         ['network recovery save/validate', caseNetworkRecovery],
         ['network recovery owner-prepared secret', caseRecoverySecret],
         ['LED and recovery Save controls are wired through bindDirty', caseSaveControlsBindDirty],
