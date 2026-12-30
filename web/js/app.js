@@ -2194,7 +2194,25 @@ async function systemPage(){const generation=state.renderGeneration,page=state.p
    $('#feature-usb-host').onchange=e=>{prev(e);setTimeout(()=>usbStorageRender(''),1200)};
    usbStorageRender('');
   }
-  if($('#check-update'))$('#check-update').onclick=()=>post('/system/update/check',{},'Update check completed');
+  if($('#check-update'))$('#check-update').onclick=async()=>{
+    if(state.busy)return;
+    setBusy(true);
+    try{await api('/system/update/check',{method:'POST',body:'{}'});toast('Update check completed')}
+    catch(error){
+      let message=error.message||tr('update.failed','Check failed');
+      const fresh=await api('/system/update').catch(()=>null);
+      // A failed POST can leave an older check record behind. Only trust a
+      // newer completed failure on this channel, never stale or raw detail.
+      if(fresh?.check_status==='error'&&fresh.channel===ota.channel&&
+         Number.isSafeInteger(fresh.last_check_epoch)&&fresh.last_check_epoch>Math.max(0,ota.last_check_epoch||0)&&
+         typeof fresh.check_error==='string'&&/^[a-z0-9_]{1,95}$/.test(fresh.check_error)){
+        const label=errorLabels[fresh.check_error];
+        message=typeof label==='string'?label:fresh.check_error;
+      }
+      toast(message,true);
+    }
+    finally{try{await render()}finally{setBusy(false)}}
+  };
   if($('#install-update'))$('#install-update').onclick=()=>confirm(`Install signed update ${ota.latest_version} to slot ${ota.inactive_slot.toUpperCase()}?`)&&post('/system/update/apply',{},'Update verified and installed');
   if($('#select-update'))$('#select-update').onclick=()=>$('#update-file').click();
   if($('#update-file'))$('#update-file').onchange=async e=>{
