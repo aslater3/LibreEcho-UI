@@ -139,6 +139,12 @@ for (const product of ['radar', 'biscuit']) {
 for (const [model, image] of [['Amazon Echo (2nd generation)', 'devices/radar'], ['radar_puffin','devices/radar'], ['Amazon Echo Dot (2nd generation)','devices/biscuit'], ['amzn,biscuit-pvt','devices/biscuit'], ['MT8163','device'], ['Echo Plus','device']]) {
     checkEqual(deviceArt({model}).image, `/assets/${image}.png`, 'board artwork: ' + model);
 }
+for (const d of [{product:'octave',model:'MT8163'}, {product:'octave',model:'radar_puffin'}, {model:'Amazon Echo Studio'}, {model:'amzn,octave'}]) {
+    checkEqual(deviceArt(d).label, 'Echo Studio', 'Studio identity survives ambiguous DT model');
+    checkEqual(deviceArt(d).image, '/assets/device.png', 'Studio uses neutral artwork, never Radar or Biscuit');
+    checkEqual(deviceArt(d).known, false, 'Studio does not claim an unavailable product photograph');
+}
+checkEqual(deviceArt({product:'unknown',model:'radar_puffin'}).label, 'Amazon Echo', 'unknown target does not inherit stale Radar artwork');
 const systemPage = vm.runInThisContext('systemPage');
 const bindVoiceHistory = vm.runInThisContext('bindVoiceHistory');
 const voiceHistoryLoad = vm.runInThisContext('voiceHistoryLoad');

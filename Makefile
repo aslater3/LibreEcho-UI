@@ -731,6 +731,13 @@ $(BUILD)/test-wake-health-api: tests/test_wake_health_api.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
 		$^ $(LDFLAGS) -lm -lpthread -o $@
 
+$(BUILD)/test-device-product: tests/test_device_product.c \
+	src/backend_linux.c src/json.c src/log.c src/service_env.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror \
+		-ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-Isrc -Isrc/adapter $< src/json.c src/log.c src/service_env.c -o $@
+
 $(BUILD)/test-light-sensor: tests/test_light_sensor.c \
 	src/backend_linux.c src/json.c src/log.c src/service_env.c
 	@mkdir -p $(BUILD)

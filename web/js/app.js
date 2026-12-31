@@ -315,9 +315,11 @@ async function loadNews(generation,page,all=false){const box=$('#news-panel');if
  if($('#news-more'))$('#news-more').onclick=()=>loadNews(generation,page,true);
  if($('#news-refresh'))$('#news-refresh').onclick=async()=>{try{await api('/news/refresh',{method:'POST',body:'{}'});toast('Refreshing news')}catch(e){toast(e.message,true)}};
  if(n&&n.enabled&&n.state==='refreshing')setTimeout(()=>loadNews(generation,page,all),3000)}
-// Both boards use MT8163. Only show specific artwork for an identifiable model.
+// A target hint takes precedence over ambiguous or stale model text.
+// Studio has no supplied product photograph: keep neutral artwork, not Radar's.
 function deviceProduct(d={}){
   const model=String(d.product||d.model||'');
+  if(/\boctave\b|\becho studio\b/i.test(model))return {label:'Echo Studio',image:'/assets/device.png',known:false};
   if(/\bbiscuit\b|\becho dot\s*\(?2nd gen/i.test(model))return {label:'Echo Dot 2nd gen',image:'/assets/devices/biscuit.png',known:true};
   if(/\bradar(?:_puffin)?\b|\becho\s*\(?2nd gen/i.test(model))return {label:'Echo 2nd gen',image:'/assets/devices/radar.png',known:true};
   return {label:'Amazon Echo',image:'/assets/device.png',known:false};

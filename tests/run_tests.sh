@@ -42,6 +42,8 @@ python3 tests/test_github_link_contract.py
 python3 tests/test_acoustic_events_placeholder.py
 python3 tests/test_acoustic_events_review_contract.py
 python3 tests/test_about_supported_devices.py
+make build/test-device-product
+./build/test-device-product
 python3 tests/test_setup_wifi_ui_contract.py
 sh tests/test_active_device_ping.sh
 sh tests/test_timezone_setup.sh
