@@ -143,6 +143,14 @@ async function renderWith(value) {
     assert(!panel.includes('Release tag') && !panel.includes('OTA SHA-256'),
         'a failed check displayed an identity');
 
+    // Blocked traffic is named instead of showing the updater's raw code.
+    for (const [code, label] of [['download_dns', 'DNS lookup failed'],
+                                 ['download_connect', 'Could not connect to the update server'],
+                                 ['download_timeout', 'Connection timed out']]) {
+        panel = updatePanel(await renderWith(update({ check_status: 'error', check_error: code })));
+        assert(panel.includes(label) && !panel.includes(code), `${code} was not rendered as a readable label`);
+    }
+
     // An installed update waiting for a restart offers the restart button, and
     // the check that finds it already installed gets a readable label.
     html = await renderWith(update({ check_status: 'error', check_error: 'update_already_pending',
@@ -259,6 +267,8 @@ async function renderWith(value) {
     assert(html.includes('Version 0.14.8&lt;rc&gt; ist zum Neustart bereit.') && html.includes('Neu starten und Update anwenden'),
         'German restart prompt must escape the version');
     assert(!html.includes('id="allow-unsigned"'), 'hidden setting became visible');
+    html = await renderWith(update({ check_status: 'error', check_error: 'download_dns' }));
+    assert(html.includes('DNS-Auflösung fehlgeschlagen'), 'German DNS error missing');
     html = await renderWith(update({ check_status: 'up-to-date' }));
     assert(html.includes('Kein Update ausgewählt.'), 'German idle message missing');
     window.LeI18n.set('en');
