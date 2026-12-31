@@ -1,0 +1,14 @@
+--- a/src/backend_linux.c
++++ b/src/backend_linux.c
+@@ -1966,5 +1966,10 @@
+         if (!isalnum((unsigned char)name[i]) && name[i] != '-')
+             return LE_INVALID;
+-    if (sethostname(name, length) != 0)
++    /* OCTAVE: web stays unprivileged. networkd owns the kernel write. */
++    char args[96], applied[65] = {0};
++    snprintf(args, sizeof(args), "{\"hostname\":\"%s\"}", name);
++    rc = adapter_json_command(LE_ADAPTER_NETWORK_SOCK, "set_hostname", args);
++    if (rc != LE_OK) return rc;
++    if (gethostname(applied, sizeof(applied) - 1) || strcmp(applied, name))
+         return LE_IO;
+     rc = adapter_json_command_timeout(LE_ADAPTER_AIRPLAY_SOCK,
