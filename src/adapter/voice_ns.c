@@ -54,6 +54,23 @@ static void process_block(struct le_voice_ns *ns)
 {
     float re[LE_VOICE_NS_FFT], im[LE_VOICE_NS_FFT];
     unsigned int i;
+    int learning = 0;
+    unsigned int valid = ns->bootstrap ? ns->history_used : LE_VOICE_NS_SUBWINDOWS;
+
+    /* The initial beam/overlap blocks may be digital silence. Don't seed
+     * every history slot with their zero minimum. Wait for a full window
+     * and a short smoothing interval of actual signal. During the first
+     * complete sub-window learn the floor at unity gain, not from the
+     * first sample of a potential utterance. Never skip overlap-add. */
+    if (ns->bootstrap && ns->signal_hops < LE_VOICE_NS_SUBWINDOW_FRAMES + 4U) {
+        for (i = 0; i < LE_VOICE_NS_HOP && !ns->input[i]; ++i)
+            ;
+        if (i < LE_VOICE_NS_HOP)
+            ++ns->signal_hops;
+        else
+            ns->signal_hops = 0;
+        learning = 1;
+    }
 
     memmove(ns->frame, ns->frame + LE_VOICE_NS_HOP,
             (LE_VOICE_NS_FFT - LE_VOICE_NS_HOP) * sizeof(ns->frame[0]));
@@ -70,7 +87,7 @@ static void process_block(struct le_voice_ns *ns)
         float noise, posterior, prior, gain, floor;
         unsigned int v;
 
-        if (!ns->frames) {
+        if (!ns->frames || (learning && ns->signal_hops <= 4U)) {
             ns->smoothed[i] = power;
             ns->minimum[i] = power;
             for (v = 0; v < LE_VOICE_NS_SUBWINDOWS; ++v)
@@ -83,9 +100,32 @@ static void process_block(struct le_voice_ns *ns)
                 ns->minimum[i] = ns->smoothed[i];
         }
         floor = ns->minimum[i];
-        for (v = 0; v < LE_VOICE_NS_SUBWINDOWS; ++v)
-            if (ns->history[v][i] < floor)
-                floor = ns->history[v][i];
+        if (ns->bootstrap && valid >= 4U) {
+            /* Treat isolated spectral notches as outliers. Use a lower
+             * quantile of *observed* minima, never unfilled slots. Four
+             * or more subwindows are required before leaving min mode. */
+            float low[LE_VOICE_NS_SUBWINDOWS + 1U];
+
+            low[0] = floor;
+            for (v = 0; v < valid; ++v) {
+                unsigned int k = v + 1U;
+                float p = ns->history[v][i];
+                while (k && low[k - 1U] > p) {
+                    low[k] = low[k - 1U];
+                    --k;
+                }
+                low[k] = p;
+            }
+            floor = low[valid / 3U];
+        } else {
+            for (v = 0; v < valid; ++v)
+                if (ns->history[v][i] < floor)
+                    floor = ns->history[v][i];
+        }
+        if (learning) {
+            ns->previous[i] = 1.0f;
+            continue;
+        }
         noise = NS_NOISE_BIAS * floor + NS_POWER_EPSILON;
         posterior = power / noise;
         prior = NS_DD_ALPHA * ns->previous[i] +
@@ -107,7 +147,11 @@ static void process_block(struct le_voice_ns *ns)
     ++ns->frames;
     /* Close a sub-window: its minimum replaces the oldest one, so the floor
        is the minimum over the last LE_VOICE_NS_SUBWINDOWS sub-windows. */
-    if (++ns->subwindow_frame == LE_VOICE_NS_SUBWINDOW_FRAMES) {
+    if (learning && ns->signal_hops <= 4U)
+        ns->subwindow_frame = 0;
+    else if (++ns->subwindow_frame == LE_VOICE_NS_SUBWINDOW_FRAMES) {
+        if (ns->history_used < LE_VOICE_NS_SUBWINDOWS)
+            ++ns->history_used;
         memcpy(ns->history[ns->subwindow_index], ns->minimum,
                sizeof(ns->minimum));
         memcpy(ns->minimum, ns->smoothed, sizeof(ns->minimum));
@@ -154,6 +198,14 @@ void le_voice_ns_reset(struct le_voice_ns *ns)
     memset(ns->output, 0, sizeof(ns->output));
     ns->position = 0;
     ns->frames = 0;
+    ns->signal_hops = 0;
+    ns->history_used = 0;
+}
+
+void le_voice_ns_set_bootstrap(struct le_voice_ns *ns, int enabled)
+{
+    if (ns)
+        ns->bootstrap = enabled != 0;
 }
 
 int le_voice_ns_init(struct le_voice_ns *ns, int attenuation_db)

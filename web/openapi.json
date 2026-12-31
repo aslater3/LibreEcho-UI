@@ -479,7 +479,7 @@
      "Audio"
     ],
     "summary": "Read audio state",
-    "description": "Returns available audio state, including volume_leveling (experimental music automatic volume leveling, false by default) and the separate reply volume: reply_volume (0-100, the level spoken replies, announcements and chimes play at; equal to volume while following) and reply_volume_custom (false while replies follow the master volume, the default) and duck_percent (the residual media level while music is ducked under higher-priority audio such as voice turns and announcements, percent 0-100) and duck_percent_custom (false while the audio engine's compiled default applies) and microphone_mix (how the microphone array is mixed for voice: beamformer, the default, average or single) and microphone_lane (the array microphone used by single: 0-6, or -1 for automatic) and eq (the owner four-band equaliser: {preset, bass, low_mid, high_mid, treble}, bands in dB from -6 to 6 in 0.5 steps; preset is flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom and names the values only while they match) and boost_db (speaker boost: 0, 3 or 6). On images without audiod, the 200 response contains data.available=false and data.unavailable=true; this is an expected capability result, not an HTTP error. tts_engine reports which engine speaks (sherpa = on-device, wyoming = Wyoming server, home-assistant = Assist pipeline) and tts_voice_settings where its voice is set (audio, voice-pipeline, home-assistant). tts_voice and tts_voices describe that engine's voice: the local picker list only for sherpa, the configured Wyoming voice for wyoming, and an empty list for home-assistant.",
+    "description": "On Radar, `microphone_gain` reports the requested percentage, not a measured level. `microphone_gain_hardware` (MICPGA, 0–80) and `microphone_input_gain_hardware` (DIF1, 0–1) report raw mixer values, not dB. Each group independently returns `available: false` if incomplete or unsupported. Otherwise `raw_stereo_values` contains four [left, right] pairs in `adc_order` A through D, `raw_minimum` and `raw_maximum` describe the range, and `consistent` means all eight readings match one another, not necessarily the request. Reading status does not set the gains. Returns available audio state, including volume_leveling (experimental music automatic volume leveling, false by default) and the separate reply volume: reply_volume (0-100, the level spoken replies, announcements and chimes play at; equal to volume while following) and reply_volume_custom (false while replies follow the master volume, the default) and duck_percent (the residual media level while music is ducked under higher-priority audio such as voice turns and announcements, percent 0-100) and duck_percent_custom (false while the audio engine's compiled default applies) and microphone_mix (how the microphone array is mixed for voice: beamformer, the default, average or single) and microphone_lane (the array microphone used by single: 0-6, or -1 for automatic) and eq (the owner four-band equaliser: {preset, bass, low_mid, high_mid, treble}, bands in dB from -6 to 6 in 0.5 steps; preset is flat, bass_boost, treble_boost, vocal, loudness, late_night, warm or custom and names the values only while they match) and boost_db (speaker boost: 0, 3 or 6). On images without audiod, the 200 response contains data.available=false and data.unavailable=true; this is an expected capability result, not an HTTP error. tts_engine reports which engine speaks (sherpa = on-device, wyoming = Wyoming server, home-assistant = Assist pipeline) and tts_voice_settings where its voice is set (audio, voice-pipeline, home-assistant). tts_voice and tts_voices describe that engine's voice: the local picker list only for sherpa, the configured Wyoming voice for wyoming, and an empty list for home-assistant.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -1392,7 +1392,7 @@
      "LED and buttons"
     ],
     "summary": "Update button mappings, cues, action, and brightness",
-    "description": "At least one recognized button field is required. All supplied fields are validated before applying the update. `tones` is a boolean; `action` is one of `sound`, `noise`, `listen`, `playpause`, or `disabled` (`noise` toggles a sleep sound: white noise until the next press; `listen` starts a voice request as if the wake word had been heard; `playpause` pauses and resumes internet radio and stops and restarts a sleep sound); `action_long` is `same` (the default: no separate long press, the button acts when pressed) or any `action` value, run when the action button is held for 800 ms, in which case a quicker press runs `action` on release; `action_sounds` is a comma-separated rotation list of lowercase sound names, each 1–48 characters; `action_brightness` and `mute_brightness` are integers from 0 through 100. Missing, malformed, or out-of-range settings return 400. Persistence failure returns 503 and preserves prior preferences.",
+    "description": "At least one recognized button field is required. All supplied fields are validated before applying the update. `tones` is a boolean; `action` is one of `sound`, `noise`, `listen`, `playpause`, or `disabled` (`noise` toggles a sleep sound: white noise until the next press; `listen` starts a voice request as if the wake word had been heard; `playpause` pauses and resumes internet radio and stops and restarts a sleep sound); `action_long` is `same` (the default: no separate long press, the button acts when pressed), any `action` value, or `bluetooth_pairing` (Start Bluetooth pairing; long-press-only opt-in, requires Bluetooth already enabled, yellow breathing ring and short tone on success unless tones are off; btd ends the window after 120 seconds without extending it on repeated holds), run when the action button is held for 800 ms, in which case a quicker press runs `action` on release; `action_sounds` is a comma-separated rotation list of lowercase sound names, each 1–48 characters; `action_brightness` and `mute_brightness` are integers from 0 through 100. Missing, malformed, or out-of-range settings return 400. Persistence failure returns 503 and preserves prior preferences.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -1441,6 +1441,7 @@
          "action_long": {
           "type": "string",
           "enum": [
+           "bluetooth_pairing",
            "same",
            "sound",
            "noise",
@@ -1730,7 +1731,7 @@
      "Device"
     ],
     "summary": "Validate, apply and persist portable configuration",
-    "description": "Takes the export format. The equaliser keys (eq_preset, eq_bass, eq_low_mid, eq_high_mid, eq_treble) and boost_db are optional; present ones follow the rules of PUT /audio and an invalid one rejects the whole import with 400.",
+    "description": "Takes the export format on any backend. Non-mock backends preserve hostname, Wi-Fi/Bluetooth MAC overrides and service-owned integration bits (1, 8, 16, 32, 64); import does not start those services. Setter or persistence failures attempt to restore the previous live settings and restore the API context. The equaliser keys (eq_preset, eq_bass, eq_low_mid, eq_high_mid, eq_treble) and boost_db are optional; present ones follow the rules of PUT /audio and an invalid one rejects the whole import with 400.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
@@ -2428,7 +2429,7 @@
      "Device"
     ],
     "summary": "Read device identity and audio capability",
-    "description": "Identity plus an optional `audio` object describing capture, output and streaming capability. `audio` and every member of it are optional: older daemons omit it and the mock backend does not synthesize one, so clients render what is present. An empty `audio.streaming.decoders` means the device cannot decode compressed streams itself; `audio.streaming.available` lists the transports that deliver already-decoded audio. `room` is the optional room this device is in (empty when unset).",
+    "description": "Optional `product` is a display hint (radar, biscuit or empty). Identity plus an optional `audio` object describing capture, output and streaming capability. `audio` and every member of it are optional: older daemons omit it and the mock backend does not synthesize one, so clients render what is present. An empty `audio.streaming.decoders` means the device cannot decode compressed streams itself; `audio.streaming.available` lists the transports that deliver already-decoded audio. `room` is the optional room this device is in (empty when unset).",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"

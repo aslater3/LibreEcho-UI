@@ -281,6 +281,7 @@ struct bt_context {
     int mgmt_fd;
     int scanning;
     int pairing_mode;
+    uint64_t pairing_deadline_ms; /* Optional button-owned window; never renewed. */
     int pairing_saved_connectable;
     int pairing_saved_discoverable;
     int pairing_saved_bondable;
@@ -2203,10 +2204,19 @@ static int set_pairing_mode(struct bt_context *context, int enabled)
                                         context->pairing_saved_bondable);
     if (!result) {
         context->pairing_mode = 0;
+        context->pairing_deadline_ms = 0;
         led_pattern("stop", 0, 0, 0, 0, 0);
         le_log_info("btd: pairing mode disabled");
     }
     return result;
+}
+
+/* Driven by the daemon, not the initiating client. Retain an expired deadline
+ * on controller failure so the next loop retries rather than losing cleanup. */
+static void pairing_mode_expire(struct bt_context *context, uint64_t now_ms)
+{
+    if (context->pairing_deadline_ms && now_ms >= context->pairing_deadline_ms)
+        (void)set_pairing_mode(context, 0);
 }
 
 static int handle_request(struct bt_context *context, char *message,
@@ -2255,6 +2265,9 @@ static int handle_request(struct bt_context *context, char *message,
                                                "Bluetooth power-off failed");
             context->enabled = 0;
             context->capability_ready = 0;
+            context->pairing_mode = 0;
+            context->pairing_deadline_ms = 0;
+            led_pattern("stop", 0, 0, 0, 0, 0);
             return le_adapter_respond_ok(response, response_size, id,
                                          "{\"enabled\":false}");
         }
@@ -2408,7 +2421,22 @@ static int handle_request(struct bt_context *context, char *message,
         return le_adapter_respond_ok(response, response_size, id, data);
     }
     if (!strcmp(command, "pairing_mode")) {
-        int enabled;
+        int enabled, timeout_ms = 0;
+        uint64_t now_ms = bt_monotonic_ms();
+        /* Adapter-only option: HTTP pairing-mode retains its existing contract. */
+        const char *timeout = json_value(args, "timeout_ms");
+        if (timeout) {
+            char *end;
+            long parsed;
+            errno = 0;
+            parsed = strtol(timeout, &end, 10);
+            while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+            if (errno || end == timeout || parsed < 1 || parsed > 120000 ||
+                (*end != ',' && *end != '}'))
+                return le_adapter_respond_err(response, response_size, id,
+                                               "timeout_ms must be 1..120000");
+            timeout_ms = (int)parsed;
+        }
         if (json_integer(args, "enabled", &enabled) != 0) {
             const char *p = json_value(args, "enabled");
             if (!p || (strncmp(p, "true", 4) && strncmp(p, "false", 5)))
@@ -2422,6 +2450,11 @@ static int handle_request(struct bt_context *context, char *message,
         if (set_pairing_mode(context, enabled) != 0)
             return le_adapter_respond_err(response, response_size, id,
                                            "Bluetooth pairing mode could not be changed");
+        /* Do not extend a running window or turn it indefinite on a later
+           request without timeout_ms. A pre-existing manual session is bounded
+           when the button explicitly requests a window. */
+        if (enabled && timeout_ms && !context->pairing_deadline_ms)
+            context->pairing_deadline_ms = now_ms + (unsigned)timeout_ms;
         return le_adapter_respond_ok(response, response_size, id,
                                      enabled ? "{\"pairing_mode\":true}" :
                                      "{\"pairing_mode\":false}");
@@ -2928,6 +2961,7 @@ int main(int argc, char **argv)
                                             read_master_volume());
             }
         }
+        pairing_mode_expire(&context, bt_monotonic_ms());
         proxy_scan_expire(&context);
         if (pollfds[0].revents & POLLIN) {
             int client = le_adapter_accept(listener);

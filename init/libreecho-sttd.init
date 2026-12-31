@@ -9,6 +9,14 @@
 
 [ -r /etc/default/libreecho-sttd ] && . /etc/default/libreecho-sttd
 
+# Voice front-end candidate: the image opts in; per-service 0 wins.
+if [ -r /etc/libreecho/voice-front-end ] &&
+   grep -qx 'radar-v1' /etc/libreecho/voice-front-end &&
+   grep -qx 'target_id=radar_puffin' /etc/libreecho/target; then
+    export LE_STT_EXPERIMENTAL_DIGITAL_START="${LE_STT_EXPERIMENTAL_DIGITAL_START-1}"
+fi
+# End voice front-end candidate.
+
 PAYLOAD=${PAYLOAD:-/data/libreecho/features/stt/payload.squashfs}
 RUNTIME_ROOT=${RUNTIME_ROOT:-/run/libreecho/features/stt/root}
 DAEMON=${DAEMON:-$RUNTIME_ROOT/usr/local/sbin/libreecho-sttd}

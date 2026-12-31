@@ -767,6 +767,7 @@ static int configure_capture_path(const struct micd_config *config)
         {"SpiTimeStamps", "0", NULL}
     };
     size_t i;
+    unsigned int fallback_mask = 0;
 
     for (i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
         if (apply_mixer_setting(config->mixer_bin, &settings[i]) < 0) {
@@ -804,9 +805,13 @@ static int configure_capture_path(const struct micd_config *config)
                              micpga_controls[i]);
                 return -1;
             }
+            fallback_mask |= 1U << i;
         }
     }
-    le_log_info("micd: capture PGA set to %s", micpga);
+    /* Successful mixer commands do not constitute independent ADC readback. */
+    le_log_info("micd: capture PGA requested_raw=%s fallback_mask=0x%x "
+                "fallback_raw=%d; actual hardware gain unverified",
+                micpga, fallback_mask, MICPGA_DEFAULT_VOLUME);
     return 0;
 }
 
@@ -1406,6 +1411,12 @@ static int relay_capture_mono(int client_fd, unsigned long id,
         while (waitpid(capture, NULL, 0) < 0 && errno == EINTR)
             ;
         return -1;
+    }
+    {
+        const char *beam_group = getenv("LE_MIC_EXPERIMENTAL_BEAM_GROUP");
+
+        if (beam_group && strcmp(beam_group, "1") == 0)
+            le_beamformer_set_experimental_group_select(&beamformer, 1);
     }
     le_voice_highpass_init(&highpass);
     mix_mask = beam_mic_mask();

@@ -256,3 +256,69 @@ standard and a real alarm before any conformance claim. Only the T3 pattern is
 covered; the CO (T4) pattern has short pulses that do not fit these windows.
 The setting is not persisted, not exposed in the HTTP API and not forwarded to
 Home Assistant yet.
+
+## Opt-in render clock and noise estimation experiments
+
+All switches below are local process environment variables. Only a literal
+`1` opts in. The combined Radar candidate opts in to the five controls below
+only when `/etc/libreecho/voice-front-end` contains `radar-v1` and the board
+is `radar_puffin`. Normal images omit the marker. Set a control to `0` in the
+corresponding service environment before restarting it to isolate one change.
+No owner settings are rewritten. Keep the existing ADC and digital gain,
+noise-suppression preference and 500 ms endpoint rule. Hardware comparison
+against the signed D0/Piper baseline is required before promoting the profile.
+
+- `LE_WAKED_EXPERIMENTAL_REF_EDGE=1` (`waked`): retain fresh reference PCM
+  at a start, but not stale segments or resampler history. Estimate capture
+  time from the end of each read minus the mono samples outstanding in the
+  read buffer and, where available, the stream socket (`FIONREAD`). Advance
+  by 160 samples per block even when multiple blocks arrive together. Use
+  the minimum slack over a second for bounded forward drift correction and
+  re-anchor on a gap beyond the 250 ms reference timeout. Packet freshness
+  and health checks still use monotonic wall time. A pre-render mic block
+  passes through dry without consuming the first speaker packet. Skip the
+  elapsed prefix of a late start and at most the measured hole mid-stream.
+  `capture_max_backlog_us` is estimated software backlog, not acoustic lag;
+  `capture_reanchors`, `ref_aligned_starts`, `ref_leading_pad_samples` and
+  `ref_late_samples_skipped` separate resets, padding and late reference.
+  Neither a socket read nor a post-write render stamp is a hardware clock.
+  This does not add a mic buffer or change the ALSA configuration.
+- `LE_WAKED_EXPERIMENTAL_RESIDUAL=1` (`waked`, requires the preceding
+  switch): bounded additional attenuation after Speex. Requires a confident
+  render match at the same lag on successive frames and evidence that the
+  linear canceller removed more than half the input energy. The render-only
+  history covers up to 120 ms of lag plus the current 10 ms block. Search is
+  limited to one block of lags per invocation. Bypass on missing/quiet
+  render or weak evidence; do not apply this to unrelated speech. No mic
+  history is added. Very quiet overlapping speech still needs room testing.
+- `LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP=1` (`agentd`): when the existing
+  noise suppression option is on, ignore silent startup padding and seed
+  the estimator from observed windows. A lower quantile of subwindow minima
+  prevents a single transient notch from pinning the floor. No extra
+  buffering or change to the 256-sample noise suppressor latency.
+- `LE_MIC_EXPERIMENTAL_BEAM_GROUP=1` (`micd`): independent beam-selection
+  experiment. It is not required for the echo-reference or suppression fixes.
+- `LE_STT_EXPERIMENTAL_DIGITAL_START=1` (`sttd`, local Sherpa only): for
+  the separately validated corrected D0 model directory, restart the
+  recognizer stream once at the first nonzero sample after at least 1.5 s
+  of uninterrupted digital zero at turn start. No amplitude threshold,
+  earlier room audio, added sleep or change to the real-input limit. A
+  nonzero sample disarms the logic for the rest of the turn. The switch
+  does not select, download or replace the model. Leave off for the original
+  decoder. This is not a voice activity detector for noisy rooms.
+
+Use `SHERPA_HOST_PREFIX=/path/to/sdk LE_TEST_D0_MODEL_DIR=/path/to/model python3 tests/test_stt_digital_start.py`
+to exercise the host C++ adapter and check all four model hashes. The test
+uses three cuts of one public fixture, not independent speakers. Run it
+separately from the synthetic DSP tests.
+
+Run `make test-voice-front-end SPEEX_PREFIX=/path/to/speexdsp` with the
+same static SpeexDSP library used for the other host voice tests. This uses
+synthetic samples and private sockets only. The matrix reports `chain_db`
+(including array attenuation), `linear_erle_db` (post-beam input versus
+Speex output), and `erle_db` (post-beam input versus output including any
+residual attenuation). Only echo-only rows marked `erle_valid=1` support
+an echo-reduction comparison. The uncorrelated-reference control must not
+activate the post-filter. These tests do not establish acoustic performance,
+wake-word rates or word accuracy. Do not infer an acoustic delay constant
+from an offline packet schedule.

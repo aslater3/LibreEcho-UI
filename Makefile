@@ -731,6 +731,13 @@ $(BUILD)/test-wake-health-api: tests/test_wake_health_api.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
 		$^ $(LDFLAGS) -lm -lpthread -o $@
 
+$(BUILD)/test-device-product: tests/test_device_product.c \
+	src/backend_linux.c src/json.c src/log.c src/service_env.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror \
+		-ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-Isrc -Isrc/adapter $< src/json.c src/log.c src/service_env.c -o $@
+
 $(BUILD)/test-light-sensor: tests/test_light_sensor.c \
 	src/backend_linux.c src/json.c src/log.c src/service_env.c
 	@mkdir -p $(BUILD)
@@ -1124,7 +1131,9 @@ $(BUILD)/tts_engine_sherpa.arm.o: $(TTSD_SHERPA_CXX_SOURCES)
 $(BUILD)/stt_engine_sherpa.arm.o: $(STTD_SHERPA_CXX_SOURCES)
 	$(CROSS_COMPILE)g++ $(SHERPA_CXXFLAGS) -c $< -o $@
 
-$(BUILD)/ttsd.arm.o: src/adapter/ttsd.c
+$(BUILD)/adapter/agentd.o $(BUILD)/adapter/ttsd.o $(BUILD)/test-agentd-clock: src/adapter/tts_boundaries.h
+
+$(BUILD)/ttsd.arm.o: src/adapter/ttsd.c src/adapter/tts_boundaries.h src/adapter/tts_level.h
 	$(CROSS_COMPILE)$(CC) -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-D_POSIX_C_SOURCE=200809L -DLE_TTSD_ENGINE_SHERPA -std=c99 -O2 -Isrc -Isrc/adapter -c $< -o $@
 
@@ -1140,9 +1149,23 @@ $(BUILD)/log.arm.o: src/log.c
 	$(CROSS_COMPILE)$(CC) -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Isrc -c $< -o $@
 
+# Only the ARM Piper daemon uses these wrappers. Other ONNX users keep
+# their normal kernels. The fallback targets are the pinned ORT archives.
+PIPER_KERNEL_FLAGS := -O3 -ffp-contract=off -std=gnu11 -march=armv7-a -mtune=cortex-a53 -mfpu=neon-vfpv4 -mfloat-abi=hard -marm
+PIPER_OBJS := $(BUILD)/piper_sgemm.arm.o $(BUILD)/piper_col2im.arm.o
+PIPER_COL2IM := _ZN11onnxruntime4math8Col2imNdIfNS_11CPUMathUtilELi2EEEvPKT_PKxS7_xxS7_S7_S7_S7_iPS3_PT0_
+
+$(BUILD)/piper_sgemm.arm.o: src/adapter/piper/kernel.c src/adapter/piper/sgemm_microkernel.h
+	$(CROSS_COMPILE)$(CC) $(PIPER_KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/piper_col2im.arm.o: src/adapter/piper/portable.c src/adapter/piper/col2im_fast.h
+	$(CROSS_COMPILE)$(CC) $(PIPER_KERNEL_FLAGS) -DVALIDATE -c $< -o $@
+
 $(BUILD)/libreecho-ttsd-sherpa: $(BUILD)/ttsd.arm.o $(BUILD)/tts_engine_sherpa.arm.o \
-		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o
+		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o $(PIPER_OBJS)
 	$(CROSS_COMPILE)g++ $(SHERPA_LDFLAGS) \
+		-Wl,--wrap=MlasSgemmKernelZero -Wl,--wrap=MlasSgemmKernelAdd \
+		-Wl,--wrap=$(PIPER_COL2IM) $(PIPER_OBJS) \
 		$(BUILD)/ttsd.arm.o $(BUILD)/tts_engine_sherpa.arm.o \
 		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o \
 		-L$(FLITE_SRC)/build/arm-linux-gnueabihf/lib \
@@ -1255,6 +1278,30 @@ $(BUILD)/test-avrcp-wire-format: tests/test_avrcp_wire_format.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc $^ -lm -o $@
 
+# Silent synthetic microphone checks. No ALSA, production sockets or models.
+FRONT_END_C = src/adapter/voice_reference.c src/adapter/voice_aec_guard.c \
+		src/adapter/voice_aec.c src/adapter/voice_dsp.c
+FRONT_END_H = $(FRONT_END_C:.c=.h) src/adapter/voice_reference_policy.h \
+		src/adapter/mic_beamformer.h src/adapter/mic_beam_group.h \
+		src/adapter/voice_ns.h src/adapter/mic_array_geometry.h
+$(BUILD)/test-reference-edge: tests/test_voice_reference_edge.c $(FRONT_END_C)
+$(BUILD)/test-beam-group: tests/test_mic_beam_group.c src/adapter/mic_beamformer.c
+$(BUILD)/mic-eval: tests/mic_eval_harness.c $(FRONT_END_C) \
+		src/adapter/mic_beamformer.c src/adapter/voice_ns.c
+$(BUILD)/test-reference-edge $(BUILD)/test-beam-group $(BUILD)/mic-eval: $(FRONT_END_H)
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
+		-Wpedantic -Werror -Isrc -Isrc/adapter -I$(SPEEX_PREFIX)/include \
+		$(filter %.c,$^) $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+
+.PHONY: test-voice-front-end
+test-voice-front-end: $(BUILD)/test-reference-edge $(BUILD)/test-beam-group $(BUILD)/mic-eval
+	@set -eu; umask 077; tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/le-fe.XXXXXX"); \
+		trap 'rm -rf "$$tmp"' EXIT; export TMPDIR="$$tmp"; \
+		$(BUILD)/test-reference-edge; $(BUILD)/test-beam-group; \
+		$(BUILD)/mic-eval --mode synthetic --report-csv "$$tmp/results.csv"; \
+		test "$$(wc -l < "$$tmp/results.csv")" -eq 73
+
 $(BUILD)/test-voice-reference: tests/test_voice_reference.c src/adapter/voice_reference.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -I$(SPEEX_PREFIX)/include \
@@ -1266,6 +1313,9 @@ $(BUILD)/test-voice-aec-guard: tests/test_voice_aec_guard.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
 		-Wpedantic -Werror -Isrc -Isrc/adapter -I$(SPEEX_PREFIX)/include \
 		$^ $(SPEEX_PREFIX)/lib/libspeexdsp.a -lm -o $@
+
+$(BUILD)/test-agentd-clock: tests/test_agentd_clock.c src/adapter/agentd.c src/adapter/spoken_time.h $(filter-out $(BUILD)/adapter/agentd.o,$(AGENTD_OBJECTS))
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc tests/test_agentd_clock.c $(filter-out $(BUILD)/adapter/agentd.o,$(AGENTD_OBJECTS)) $(LDFLAGS) -lpthread -lm -o $@
 
 $(BUILD)/test-spoken-time: tests/test_spoken_time.c src/adapter/spoken_time.c
 	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra \
@@ -1519,6 +1569,8 @@ $(BUILD)/voice_aec_guard.wake.arm.o: src/adapter/voice_aec_guard.h \
 $(BUILD)/clap_detector.wake.arm.o: src/adapter/clap_detector.h
 $(BUILD)/smoke_alarm_detector.wake.arm.o: src/adapter/smoke_alarm_detector.h
 $(BUILD)/voice_reference.wake.arm.o: src/adapter/voice_reference.h
+$(BUILD)/voice_reference.wake.arm.o $(BUILD)/voice_aec_guard.wake.arm.o \
+		$(BUILD)/waked.wake.arm.o: src/adapter/voice_reference_policy.h
 $(BUILD)/voice_dsp.wake.arm.o: src/adapter/voice_dsp.h
 $(BUILD)/wake_worker.wake.arm.o: src/adapter/wake_worker.h \
 	src/adapter/wake_engine.h

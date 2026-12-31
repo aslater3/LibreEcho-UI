@@ -131,6 +131,21 @@ const navItems = vm.runInThisContext('navItems');
 const networkPage = vm.runInThisContext('networkPage');
 const devicePage = vm.runInThisContext('devicePage');
 const newsHtml = vm.runInThisContext('newsHtml');
+const newsSettingsPanel = vm.runInThisContext('newsSettingsPanel');
+const deviceArt = vm.runInThisContext('deviceProduct');
+for (const product of ['radar', 'biscuit']) {
+    checkEqual(deviceArt({product, model:'MT8163'}).image, `/assets/devices/${product}.png`, 'target artwork: ' + product);
+}
+for (const [model, image] of [['Amazon Echo (2nd generation)', 'devices/radar'], ['radar_puffin','devices/radar'], ['Amazon Echo Dot (2nd generation)','devices/biscuit'], ['amzn,biscuit-pvt','devices/biscuit'], ['MT8163','device'], ['Echo Plus','device']]) {
+    checkEqual(deviceArt({model}).image, `/assets/${image}.png`, 'board artwork: ' + model);
+}
+for (const d of [{product:'octave',model:'MT8163'}, {product:'octave',model:'radar_puffin'}, {model:'Amazon Echo Studio'}, {model:'amzn,octave'}]) {
+    checkEqual(deviceArt(d).label, 'Echo Studio', 'Studio identity survives ambiguous DT model');
+    checkEqual(deviceArt(d).image, '/assets/devices/octave.png', 'Studio uses dedicated artwork');
+    checkEqual(deviceArt(d).known, true, 'Studio is a recognized model');
+    checkEqual(fs.existsSync(path.join(__dirname, '../web', deviceArt(d).image)), true, 'Studio asset present');
+}
+checkEqual(deviceArt({product:'unknown',model:'radar_puffin'}).label, 'Amazon Echo', 'unknown target does not inherit stale Radar artwork');
 const systemPage = vm.runInThisContext('systemPage');
 const bindVoiceHistory = vm.runInThisContext('bindVoiceHistory');
 const voiceHistoryLoad = vm.runInThisContext('voiceHistoryLoad');
@@ -511,8 +526,9 @@ async function caseDeviceRoom() {
    only links to the project's own HTTPS sites. */
 async function caseNewsCard() {
     let html = newsHtml({ enabled: false, state: 'disabled', items: [] });
-    has(html, 'id="news-on"', 'news off offers Turn on');
-    has(html, 'nothing about this device is sent', 'news off explains what is fetched');
+    checkEqual(html, '', 'news off shows no panel on the Overview');
+    has(newsSettingsPanel({ enabled: false, state: 'disabled' }), 'nothing about this device is sent', 'the System switch explains what is fetched');
+    has(newsSettingsPanel({ enabled: true, state: 'fresh' }), 'id="news-enabled" type="checkbox" checked', 'the System switch shows news on');
     const items = [
         { id: 'a', type: 'release', date: '2026-10-16', title: '0.14 <img src=x>', summary: 'S', url: 'https://github.com/aslater3/LibreEcho/releases' },
         { id: 'b', type: 'security', date: '2026-10-15', title: 'Bad link', summary: '', url: 'https://evil.example/x' },
@@ -861,6 +877,30 @@ async function caseSimulationLatencyAlias() {
     checkEqual(callsFor('/assistant/history', 'GET').length, 0, 'the Simulation history no longer reads the voice collection');
 }
 
+/* `internet` is a gateway ping, so a silent gateway is "not verified", not
+   "unavailable", and only an actually failed ping explains the firewall. */
+async function caseInternetNotVerified() {
+    const saved = Object.assign({}, NETWORK);
+    const render = async values => {
+        Object.assign(NETWORK, values);
+        resetDom(); state.page = 'Network'; state.renderGeneration++;
+        await networkPage(); clearTimers();
+        const shown = /<dt>Internet<\/dt><dd[^>]*>([^<]*)<\/dd>/.exec(content.innerHTML);
+        return [shown && shown[1], content.innerHTML.includes('id="internet-hint"')].join(' ');
+    };
+    const base = { state: 'connected', gateway: '192.0.2.1' };
+    try {
+        checkEqual(await render({ ...base, internet: true, gateway_reachable: true }), 'Reachable false', 'an answered ping is reachable without a hint');
+        checkEqual(await render({ ...base, internet: false, gateway_reachable: false }), 'Not verified true', 'a failed ping is not verified and explains ICMP');
+        checkEqual(await render({ ...base, internet: false, gateway_reachable: null }), 'Not verified false', 'a pending ping is not verified without a hint');
+        checkEqual(await render({ ...base, gateway: '', internet: false, gateway_reachable: false }), 'Unavailable false', 'no gateway stays unavailable');
+        checkEqual(await render({ ...base, state: 'disconnected', internet: false, gateway_reachable: null }), 'Unavailable false', 'no Wi-Fi stays unavailable');
+    } finally {
+        for (const key of Object.keys(NETWORK)) delete NETWORK[key];
+        Object.assign(NETWORK, saved);
+    }
+}
+
 async function caseNetworkRecovery() {
     resetDom(); resetCalls();
     state.page = 'Network'; state.renderGeneration++;
@@ -1128,6 +1168,7 @@ async function main() {
         ['recent voice Clear sends the CSRF header', caseVoiceClearSendsCsrf],
         ['recent voice stale collection race', caseRecentVoiceLoadRace],
         ['Simulation history uses the latency alias', caseSimulationLatencyAlias],
+        ['internet status not verified', caseInternetNotVerified],
         ['network recovery save/validate', caseNetworkRecovery],
         ['network recovery owner-prepared secret', caseRecoverySecret],
         ['LED and recovery Save controls are wired through bindDirty', caseSaveControlsBindDirty],

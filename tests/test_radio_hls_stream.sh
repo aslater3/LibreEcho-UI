@@ -105,7 +105,13 @@ class Handler(socketserver.StreamRequestHandler):
         path = line[1]
         with lock:
             requests.append(path)
-        if path.startswith("/live/master.m3u8"):
+        if path == "/redirect-radio":
+            self.wfile.write(b"HTTP/1.0 302 Found\r\n"
+                             b"Location: /live/real.m3u8\r\n\r\n")
+        elif path == "/redirect-aac":
+            self.wfile.write(b"HTTP/1.0 308 Permanent Redirect\r\n"
+                             b"Location: icecast.aac\r\n\r\n")
+        elif path.startswith("/live/master.m3u8"):
             body = (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000,"
                     b"CODECS=\"mp4a.40.2\"\nmedia.m3u8\n")
             self.reply("application/vnd.apple.mpegurl", body)
@@ -203,13 +209,26 @@ wait_for(lambda: pcm_bytes() > 100000, "a full segment of PCM")
 call("stop")
 assert call("status")["playing"] is False
 
-# ---- ADTS over an Icecast-style response ------------------------------------
+# A direct-stream URL can redirect into HLS; segments must stay relative to
+# the resolved playlist directory, not the original root-level redirector.
 before = pcm_bytes()
-call("play", {"url": base + "/icecast.aac"})
+start = len(requests)
+call("play", {"url": base + "/redirect-radio"})
 try:
-    wait_for(lambda: pcm_bytes() > before + 50000, "ADTS PCM from a plain stream")
+    wait_for(lambda: pcm_bytes() > before + 50000, "redirected HLS PCM")
+    wait_for(lambda: "/live/seg2.ts" in requests[start:], "redirected HLS segments")
+    assert "/seg0.ts" not in requests[start:], requests[start:]
 finally:
     call("stop")
+
+# ---- ADTS over an Icecast-style response ------------------------------------
+for source in ("/icecast.aac", "/redirect-aac"):
+    before = pcm_bytes()
+    call("play", {"url": base + source})
+    try:
+        wait_for(lambda: pcm_bytes() > before + 50000, "ADTS PCM from " + source)
+    finally:
+        call("stop")
 
 server.shutdown()
 print("radiod hls + aac: ok")

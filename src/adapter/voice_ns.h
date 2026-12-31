@@ -49,12 +49,17 @@ struct le_voice_ns {
     unsigned int subwindow_index;
     unsigned long long frames;
     float floor_gain;
+    int bootstrap;
+    unsigned int signal_hops;
+    unsigned int history_used;
 };
 
 /* Returns 0, or -1 for an attenuation outside the supported range. */
 int le_voice_ns_init(struct le_voice_ns *ns, int attenuation_db);
 /* Forget the noise estimate and the delay line; keeps the attenuation. */
 void le_voice_ns_reset(struct le_voice_ns *ns);
+/* Set once after init. Reset clears the estimate but retains the mode. */
+void le_voice_ns_set_bootstrap(struct le_voice_ns *ns, int enabled);
 void le_voice_ns_process(struct le_voice_ns *ns, int16_t *samples,
                          size_t count);
 
