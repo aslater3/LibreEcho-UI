@@ -139,7 +139,9 @@ for (const product of ['radar', 'biscuit']) {
 for (const [model, image] of [['Amazon Echo (2nd generation)', 'devices/radar'], ['radar_puffin','devices/radar'], ['Amazon Echo Dot (2nd generation)','devices/biscuit'], ['amzn,biscuit-pvt','devices/biscuit'], ['MT8163','device'], ['Echo Plus','device']]) {
     checkEqual(deviceArt({model}).image, `/assets/${image}.png`, 'board artwork: ' + model);
 }
-for (const d of [{product:'octave',model:'MT8163'}, {product:'octave',model:'radar_puffin'}, {model:'Amazon Echo Studio'}, {model:'amzn,octave'}]) {
+for (const d of [{model:'MT8167B'}, {product:'lidar',model:'MT8167B'}])
+    checkEqual(deviceArt(d).image, '/assets/device.png', 'shared SoC does not imply Studio');
+for (const d of [{product:'octave',model:'MT8167B'}, {product:'octave',model:'MT8163'}, {product:'octave',model:'radar_puffin'}, {model:'Amazon Echo Studio'}, {model:'amzn,octave'}]) {
     checkEqual(deviceArt(d).label, 'Echo Studio', 'Studio identity survives ambiguous DT model');
     checkEqual(deviceArt(d).image, '/assets/devices/octave.png', 'Studio uses dedicated artwork');
     checkEqual(deviceArt(d).known, true, 'Studio is a recognized model');

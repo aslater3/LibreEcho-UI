@@ -1009,14 +1009,28 @@ static int read_dt_string(const char *name, char *out, size_t size)
     return (int)n;
 }
 
-static void read_hardware_identity(char *model, size_t model_size,
+static const char *compatible_product(const char *list, size_t n)
+{
+    if (!n || list[n - 1] != '\0') return "";
+    for (size_t i = 0; i < n && list[i]; i += strlen(list + i) + 1) {
+        const char *id = list + i;
+        if (!strcmp(id, "amzn,octave-prq") || !strcmp(id, "amzn,octave")) return "octave";
+        if (!strcmp(id, "amzn,lidar-pvt") || !strcmp(id, "amzn,lidar")) return "lidar";
+    }
+    return "";
+}
+
+static const char *read_hardware_identity(char *model, size_t model_size,
                                    char *revision, size_t revision_size)
 {
     char buffer[256], soc[96];
     int n;
 
+    const char *product = "";
     soc[0] = '\0';
     n = read_dt_string("compatible", buffer, sizeof(buffer));
+    if (n > 0 && (size_t)n < sizeof(buffer) - 1)
+        product = compatible_product(buffer, (size_t)n);
     if (n > 0) {
         int i = 0;
         /* Walk the NUL-separated entries; the SoC is the last one. */
@@ -1050,13 +1064,16 @@ static void read_hardware_identity(char *model, size_t model_size,
     } else {
         snprintf(revision, revision_size, "%s", "unknown");
     }
+    return product;
 }
 
 /* Display hint only, never hardware authorization or an installability claim.
  * Boards sharing a SoC cannot be distinguished by their DT model alone. */
-static const char *device_product_hint(const char *path)
+static const char *device_product_hint(const char *path, const char *fallback)
 {
     char target[64];
+    struct stat st;
+    if (lstat(path, &st) < 0 && errno == ENOENT) return fallback;
     if (read_line(path, target, sizeof(target)) == 0) {
         if (!strcmp(target, "target_id=radar_puffin")) return "radar";
         if (!strcmp(target, "target_id=biscuit")) return "biscuit";
@@ -1072,13 +1089,13 @@ static int device(struct le_backend *b, struct le_device_info *o)
 
     (void)b;
     memset(o, 0, sizeof(*o));
+    const char *fallback = read_hardware_identity(o->model, sizeof(o->model),
+                                                   o->hardware_revision,
+                                                   sizeof(o->hardware_revision));
     copy_string(o->product, sizeof(o->product),
-                device_product_hint("/etc/libreecho/target"));
+                device_product_hint("/etc/libreecho/target", fallback));
     read_hostname(o->hostname, sizeof(o->hostname));
     copy_string(o->name, sizeof(o->name), "LibreEcho");
-    read_hardware_identity(o->model, sizeof(o->model),
-                           o->hardware_revision,
-                           sizeof(o->hardware_revision));
     if (read_device_serial(o->serial, sizeof(o->serial)) != 0 &&
         read_redacted_boot_id(o->serial, sizeof(o->serial)) != 0)
         strcpy(o->serial, "unavailable");
