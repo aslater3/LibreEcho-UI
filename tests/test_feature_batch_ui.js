@@ -133,6 +133,11 @@ const devicePage = vm.runInThisContext('devicePage');
 const newsHtml = vm.runInThisContext('newsHtml');
 const newsSettingsPanel = vm.runInThisContext('newsSettingsPanel');
 const deviceArt = vm.runInThisContext('deviceProduct');
+checkEqual(vm.runInThisContext('overviewTemperature({temperature_c:0},{product:"octave"})'), 'Unavailable', 'Studio without thermal zone');
+checkEqual(vm.runInThisContext('overviewTemperature({temperature_c:42},{product:"octave"})'), '42 °C', 'Studio real temperature');
+checkEqual(vm.runInThisContext('overviewTemperature({temperature_c:0,temperature_available:true},{product:"octave"})'), '0 °C', 'explicit measured zero');
+checkEqual(vm.runInThisContext('lightMetric({light_lux:0}).includes("0 lux")'), true, 'zero lux remains visible');
+checkEqual(vm.runInThisContext('cpuDashboard({cpus:[{id:0,online:true,frequency_khz:0}]}).includes("No clock data")'), true, 'missing CPU clock is not zero MHz');
 for (const product of ['radar', 'biscuit']) {
     checkEqual(deviceArt({product, model:'MT8163'}).image, `/assets/devices/${product}.png`, 'target artwork: ' + product);
 }
