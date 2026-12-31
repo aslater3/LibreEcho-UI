@@ -229,7 +229,15 @@ def continuous_replacement(root, fault=False, backpressure=False, fast_reader=Fa
         # Stop/failure closes the old daemon writer even if replacement will
         # arrive immediately; only the separate reader owns its own FIFO fd.
         fds = Path(f'/proc/{daemon.process.pid}/fd')
-        assert all(os.readlink(fd) != daemon.fifo_path for fd in fds.iterdir())
+        for fd in fds.iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                # A transient control socket may close after readdir().
+                # Keep checking the remaining descriptors for the old writer.
+                continue
+            assert target != daemon.fifo_path, (fd, target)
+        assert daemon.process.poll() is None, 'ttsd exited during descriptor check'
         pending = array.array('i', [0])
         fcntl.ioctl(daemon.fd, 0x541B, pending, True)  # Linux FIONREAD
         assert pending[0] <= 4096, pending[0]
