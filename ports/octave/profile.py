@@ -25,6 +25,11 @@ replace('src/api.c', sig, '#include "../ports/octave/setup.h"\n'+sig+'''
     }''')
 replace('src/api.c', 'c->integrations|=16u;c->setup_completed=1;', 'c->integrations&=~16u;c->setup_completed=1;')
 replace('src/api.c', 'Installed feature services are not ready', 'OCTAVE: check network lease, muted codec, timer and log services')
+# Missing adapters put these field names in the unavailable array before the actual properties.
+worker = 'src/http_config_worker.inc'
+replace(worker, 'int n, local_only, telemetry, sensitivity, integrations;', 'int n, local_only, telemetry, integrations; long long sensitivity;')
+replace(worker, 'json_get_string(saved, "wake_word"', 'json_get_string_top_level(saved, "wake_word"')
+replace(worker, 'json_get_int(saved, "wake_sensitivity"', 'json_get_int64_top_level(saved, "wake_sensitivity"')
 for name in ('initial-setup.html', 'setup.html', 'index.html'):
     path = base/'web'/name
     text = path.read_text()
