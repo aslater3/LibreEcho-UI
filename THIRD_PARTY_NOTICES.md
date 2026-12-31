@@ -89,6 +89,39 @@ obligations for the linked binary belong to that image release boundary.
 in `tests/radiod_opus_fixture.h` are generated synthetic tones (no third-party
 audio) by `tests/gen_radiod_opus_fixture.py`.
 
+## GitHub mark (Octicons)
+
+The sidebar link in [`web/index.html`](web/index.html) contains the
+`mark-github` icon from [Octicons](https://github.com/primer/octicons):
+
+```text
+MIT License
+
+Copyright (c) 2026 GitHub Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The GitHub mark is a trademark of GitHub, Inc. The MIT license does not grant
+trademark rights. The mark is used unaltered and only to link to the project's
+GitHub repository; it does not imply affiliation with or endorsement by GitHub.
+
 ## Build-time and runtime integrations
 
 The following are referenced by the UI/service layer or supplied by the image
