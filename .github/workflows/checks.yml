@@ -22,7 +22,8 @@ jobs:
   source_checks:
     name: Full source checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The host suite alone can take 27 minutes before real HA setup and acceptance.
+    timeout-minutes: 45
     env:
       ESPHOMED_NOISE: '1'
       ESPHOMED_CRYPTO_PYTHON: /usr/bin/python3
