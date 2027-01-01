@@ -229,6 +229,8 @@ capacity information, not a claim about used space.
 
 #### GET /api/v1/device
 
+`product` is a display hint (`radar`, `biscuit` or empty). Older daemons may omit it.
+
 Returns device information.
 
 **Response:**
@@ -495,6 +497,8 @@ successful `200` response with `data.available: false` and
 `data.unavailable: true`; the browser uses that explicit capability result to
 render the existing unsupported state without logging an HTTP error.
 
+On Radar, `microphone_gain` reports the requested percentage, not a measured level. `microphone_gain_hardware` (MICPGA, 0–80) and `microphone_input_gain_hardware` (DIF1, 0–1) report raw mixer values, not dB. Each group independently returns `available: false` if incomplete or unsupported. Otherwise `raw_stereo_values` contains four [left, right] pairs in `adc_order` A through D, `raw_minimum` and `raw_maximum` describe the range, and `consistent` means all eight readings match one another, not necessarily the request. Reading status does not set the gains.
+
 **Response:**
 ```json
 {
@@ -502,6 +506,8 @@ render the existing unsupported state without logging an HTTP error.
   "data": {
     "volume": 50,
     "microphone_gain": 65,
+    "microphone_gain_hardware": {"available": false},
+    "microphone_input_gain_hardware": {"available": false},
     "notification_volume": 70,
     "microphone_muted": false,
     "startup_sound": true,
@@ -2563,6 +2569,9 @@ so a real backend does not apply those bits on import and keeps its current
 values; a restore therefore cannot report an integration whose service it never
 started. The mock backend applies the file because it simulates those services.
 
+Non-mock imports also preserve the device hostname and Wi-Fi/Bluetooth MAC
+overrides. Wake-word settings are applied first; a setter or persistence failure
+restores the API context and attempts to restore the previous live settings.
 **Request:** Raw config JSON (same format as export).
 
 **Response:**
@@ -2967,7 +2976,20 @@ is one of `sound`, `noise`, `listen`, `playpause` or `disabled`:
 - `disabled` does nothing.
 
 `action_long` is what holding the action button does: `same` (the default) or
-any `action` value. With `same` there is no separate long press and the button
+any `action` value, or `bluetooth_pairing` (**Start Bluetooth pairing**, long
+press only, opt-in). Bluetooth must already be enabled: this action never powers
+it on. A successful request starts the yellow breathing pairing ring and a short
+rising tone (unless `tones` is off). Failed or unavailable Bluetooth produces no
+success cue. After 120 seconds the daemon automatically leaves pairing mode,
+restoring the previous connectable, discoverable and bondable settings and
+stopping the Bluetooth ring. Cleanup runs on its bounded event-loop cadence;
+if the controller refuses restoration, the expired deadline is retained and
+cleanup is retried rather than reported as successful. Repeated holds do not
+extend the active window. The timeout belongs to `btd`, not the button daemon;
+turning Bluetooth off also clears it. The existing manual Bluetooth-page
+pairing control remains available and unchanged.
+
+With `same` there is no separate long press and the button
 acts the moment it is pressed, as before. With any other value a press held
 for 800 ms runs `action_long` while the button is still down, and a shorter
 press runs `action` when the button is released.

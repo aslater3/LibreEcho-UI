@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static int failures;
-static const char *config_path = "/tmp/libreecho-button-settings-test.json";
+static char config_path[256], backup_path[264];
 static const char csrf[] =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -54,7 +54,7 @@ static void write_button_status(const char *path, int privacy, int lamp)
 static int init_context(struct api_context *context, struct le_backend **backend)
 {
     unlink(config_path);
-    unlink("/tmp/libreecho-button-settings-test.json.bak");
+    unlink(backup_path);
     if (le_backend_init(backend, "mock", NULL, NULL, 7) != LE_OK)
         return 0;
     if (api_init(context, *backend, 1, 1, NULL, NULL, csrf,
@@ -96,6 +96,9 @@ int main(void)
     char body[512], oversized[220];
     const char *positive_only = getenv("LIBREECHO_BUTTON_SETTINGS_POSITIVE_ONLY");
 
+    snprintf(config_path, sizeof(config_path), "%s/button-settings-%ld.json",
+             getenv("TMPDIR") ? getenv("TMPDIR") : ".", (long)getpid());
+    snprintf(backup_path, sizeof(backup_path), "%s.bak", config_path);
     CHECK(init_context(&context, &backend), "initialise mock API context");
     if (!backend)
         return 1;
@@ -117,8 +120,11 @@ int main(void)
      * released, unread, and a record too old to trust (0.14 #258).
      */
     {
-        char status_path[] = "/tmp/libreecho-buttond-status-XXXXXX";
-        int status_fd = mkstemp(status_path);
+        char status_path[600];
+        int status_fd;
+        snprintf(status_path, sizeof(status_path), "%s/buttond-status-XXXXXX",
+                 getenv("TMPDIR") ? getenv("TMPDIR") : ".");
+        status_fd = mkstemp(status_path);
 
         CHECK(status_fd >= 0, "create a buttond status path");
         if (status_fd >= 0) {
@@ -206,6 +212,24 @@ int main(void)
     CHECK(request(&context, "PUT", "{\"action\":\"playpause\",\"action_sounds\":\"doorbell,listen\"}",
                   &response) == 200,
           "listen and playpause actions remain accepted");
+    CHECK(request(&context, "PUT", "{\"action_long\":\"bluetooth_pairing\"}", &response) == 200 &&
+          !strcmp(context.button_action_long, "bluetooth_pairing") &&
+          !strcmp(context.button_action, "playpause"),
+          "Bluetooth pairing is opt-in and leaves the short action unchanged");
+    {
+        char saved[16384], action[24] = "";
+        CHECK(config_read(config_path, saved, sizeof(saved)) > 0 &&
+              json_get_string(saved, "button_action_long", action, sizeof(action)) > 0 &&
+              !strcmp(action, "bluetooth_pairing"), "pairing long press persists");
+        CHECK(le_backend_init(&restarted_backend, "mock", NULL, NULL, 8) == LE_OK &&
+              api_init(&restarted, restarted_backend, 1, 1, NULL, NULL, csrf,
+                       config_path, NULL) == 0 &&
+              !strcmp(restarted.button_action_long, "bluetooth_pairing"),
+              "pairing long press survives restart");
+        le_backend_destroy(restarted_backend);
+    }
+    expect_invalid_without_mutation(&context, "{\"action\":\"bluetooth_pairing\"}",
+                                    "Bluetooth pairing is not a short-press action");
     CHECK(request(&context, "PUT", "{\"action_long\":\"listen\"}", &response) == 200 &&
           !strcmp(context.button_action_long, "listen") &&
           !strcmp(context.button_action, "playpause") &&
@@ -251,7 +275,7 @@ int main(void)
         le_backend_destroy(restarted_backend);
         le_backend_destroy(backend);
         unlink(config_path);
-        unlink("/tmp/libreecho-button-settings-test.json.bak");
+        unlink(backup_path);
         if (failures)
             return 1;
         puts("button settings: ordinary positive lane ok");
@@ -371,7 +395,7 @@ int main(void)
     le_backend_destroy(restarted_backend);
     le_backend_destroy(backend);
     unlink(config_path);
-    unlink("/tmp/libreecho-button-settings-test.json.bak");
+    unlink(backup_path);
     if (failures) {
         fprintf(stderr, "%d button settings test failures\n", failures);
         return 1;

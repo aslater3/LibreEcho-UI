@@ -143,6 +143,14 @@ async function renderWith(value) {
     assert(!panel.includes('Release tag') && !panel.includes('OTA SHA-256'),
         'a failed check displayed an identity');
 
+    // Blocked traffic is named instead of showing the updater's raw code.
+    for (const [code, label] of [['download_dns', 'DNS lookup failed'],
+                                 ['download_connect', 'Could not connect to the update server'],
+                                 ['download_timeout', 'Connection timed out']]) {
+        panel = updatePanel(await renderWith(update({ check_status: 'error', check_error: code })));
+        assert(panel.includes(label) && !panel.includes(code), `${code} was not rendered as a readable label`);
+    }
+
     // An installed update waiting for a restart offers the restart button, and
     // the check that finds it already installed gets a readable label.
     html = await renderWith(update({ check_status: 'error', check_error: 'update_already_pending',
@@ -175,10 +183,80 @@ async function renderWith(value) {
     assert(!panel.includes('<script>') && panel.includes('&quot;&gt;&lt;script&gt;'),
         'the OTA digest was not escaped before rendering');
 
+    // A failed check must fetch the newly written reason before notifying the
+    // user, not leave the generic POST failure visible until a manual refresh.
+    const pageApi = globalThis.api, pageRender = globalThis.render, pageToast = globalThis.toast;
+    const events = [];
+    globalThis.render = async () => { events.push(['render']); };
+    globalThis.toast = (message, error = false) => { events.push(['toast', message, error]); };
+    async function checkWith(before, after, failure = new Error('I/O failure')) {
+        globalThis.api = pageApi;
+        await renderWith(before);
+        events.length = 0;
+        globalThis.api = async (path, options = {}) => {
+            events.push(['api', path, options.method || 'GET']);
+            if (path === '/system/update/check') {
+                assert(options.method === 'POST' && options.body === '{}', 'check POST contract changed');
+                if (failure) throw failure;
+                return {};
+            }
+            if (path === '/system/update') {
+                if (after instanceof Error) throw after;
+                return after;
+            }
+            throw new Error(`unexpected check API path ${path}`);
+        };
+        await elements.get('check-update').onclick();
+        assert(!vm.runInThisContext('state.busy'), 'check left controls busy');
+        const notifications = events.filter(e => e[0] === 'toast');
+        assert(notifications.length === 1, `expected one check notification: ${JSON.stringify(events)}`);
+        assert(events.findIndex(e => e[0] === 'toast') < events.findIndex(e => e[0] === 'render'),
+            'check result was not notified before refreshing the page');
+        return notifications[0];
+    }
+    const before = update({ check_status: 'error', check_error: 'asset_missing' });
+    const fresh = overrides => update({ check_status: 'error', check_error: 'download_transport',
+        last_check_epoch: before.last_check_epoch + 1, ...overrides });
+    let notification = await checkWith(before, fresh({}));
+    assert(notification[1] === 'Network error' && notification[2], 'fresh labelled failure was not shown immediately');
+    assert(events.some(e => e[1] === '/system/update' && e[2] === 'GET'), 'failed check did not refresh OTA status');
+    for (const reason of ['dev_pointer_invalid', 'constructor', '__proto__']) {
+        notification = await checkWith(before, fresh({ check_error: reason }));
+        assert(notification[1] === reason && notification[2], 'unlabelled sanitized reason was hidden');
+    }
+    notification = await checkWith(before, fresh({ check_error: 'update_already_pending', pending_reboot: true }));
+    assert(notification[1] === 'Update installed — restart to finish', 'pending-update label was not reused');
+    for (const after of [before, fresh({ last_check_epoch: before.last_check_epoch - 1 }),
+                         fresh({ check_status: 'checking' }), fresh({ check_status: 'up-to-date' }),
+                         fresh({ check_error: '' }), fresh({ check_error: '<script>bad</script>' }),
+                         fresh({ check_error: 'bad reason\nprivate detail' }), fresh({ check_error: 'a'.repeat(96) }),
+                         fresh({ channel: 'stable' }), fresh({ last_check_epoch: 'invalid' }),
+                         null, new Error('status unavailable')]) {
+        notification = await checkWith(before, after);
+        assert(notification[1] === 'I/O failure' && notification[2],
+            `stale, unsafe or unavailable status replaced the original failure: ${JSON.stringify(after)}`);
+    }
+    notification = await checkWith(before, null, new Error(''));
+    assert(notification[1] === 'Check failed' && notification[2], 'missing original error has no fallback');
+    notification = await checkWith(before, null, null);
+    assert(notification[1] === 'Update check completed' && !notification[2], 'successful check changed');
+    assert(!events.some(e => e[1] === '/system/update'), 'successful check fetched failure status');
+    vm.runInThisContext('state.busy = true');
+    events.length = 0;
+    await elements.get('check-update').onclick();
+    assert(events.length === 0, 'busy check submitted another request');
+    vm.runInThisContext('state.busy = false');
+    globalThis.api = pageApi;
+
     for (const file of ['i18n', 'i18n-en', 'i18n-de']) {
         vm.runInThisContext(fs.readFileSync(`web/js/${file}.js`, 'utf8'), { filename: file });
     }
     window.LeI18n.set('de');
+    notification = await checkWith(before, fresh({}));
+    assert(notification[1] === 'Netzwerkfehler' && notification[2], 'check failure label was not translated');
+    globalThis.api = pageApi;
+    globalThis.render = pageRender;
+    globalThis.toast = pageToast;
     html = await renderWith(update({ allow_unsigned: true, resolved_release_tag: TAG, ota_sha256: DIGEST }));
     for (const phrase of ['Systemupdate', 'Installierte Version', 'Update-Kanal', 'Updates automatisch installieren',
                           'Signaturen werden bei heruntergeladenen Updates immer geprüft.',
@@ -189,6 +267,8 @@ async function renderWith(value) {
     assert(html.includes('Version 0.14.8&lt;rc&gt; ist zum Neustart bereit.') && html.includes('Neu starten und Update anwenden'),
         'German restart prompt must escape the version');
     assert(!html.includes('id="allow-unsigned"'), 'hidden setting became visible');
+    html = await renderWith(update({ check_status: 'error', check_error: 'download_dns' }));
+    assert(html.includes('DNS-Auflösung fehlgeschlagen'), 'German DNS error missing');
     html = await renderWith(update({ check_status: 'up-to-date' }));
     assert(html.includes('Kein Update ausgewählt.'), 'German idle message missing');
     window.LeI18n.set('en');

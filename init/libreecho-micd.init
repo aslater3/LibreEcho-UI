@@ -9,6 +9,14 @@
 
 [ -r /etc/default/libreecho-micd ] && . /etc/default/libreecho-micd
 
+# Voice front-end candidate: the image opts in; per-service 0 wins.
+if [ -r /etc/libreecho/voice-front-end ] &&
+   grep -qx 'radar-v1' /etc/libreecho/voice-front-end &&
+   grep -qx 'target_id=radar_puffin' /etc/libreecho/target; then
+    export LE_MIC_EXPERIMENTAL_BEAM_GROUP="${LE_MIC_EXPERIMENTAL_BEAM_GROUP-1}"
+fi
+# End voice front-end candidate.
+
 DAEMON=${DAEMON:-/usr/local/sbin/libreecho-micd}
 PIDFILE=${PIDFILE:-/var/run/libreecho-micd.pid}
 LOGFILE=${LOGFILE:-/var/log/libreecho-micd.log}

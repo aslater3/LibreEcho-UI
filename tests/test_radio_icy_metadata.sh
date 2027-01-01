@@ -54,6 +54,9 @@ FIRST = "Test Artist - First Track"
 SECOND = "Test Artist - Second Track"
 
 seen = {"header": None}
+requests = []
+redirects = {}
+last_response = threading.Event()
 
 
 def block(text):
@@ -82,6 +85,16 @@ class Station(socketserver.BaseRequestHandler):
                 return
             request += chunk
         seen["header"] = request.decode("latin-1")
+        path = request.split(b" ", 2)[1].decode("ascii")
+        requests.append((path, request))
+        if path in redirects:
+            status, location = redirects[path]
+            reply = ("HTTP/1.0 %d Redirect\r\n" % status).encode()
+            if location is not None:
+                reply += b"lOcAtIoN: " + location.encode("ascii") + b"\r\n"
+            self.request.sendall(reply + b"\r\nredirect body is not audio")
+            last_response.set()
+            return
         self.request.sendall(
             b"ICY 200 OK\r\n"
             b"content-type: audio/mpeg\r\n"
@@ -112,7 +125,8 @@ class Server(socketserver.ThreadingTCPServer):
 
 server = Server(("127.0.0.1", 0), Station)
 threading.Thread(target=server.serve_forever, daemon=True).start()
-url = "http://127.0.0.1:%d/stream" % server.server_address[1]
+base = "http://127.0.0.1:%d" % server.server_address[1]
+url = base + "/stream"
 
 path = os.environ["LIBREECHO_RADIO_TEST_SOCKET"]
 sequence = 0
@@ -174,6 +188,73 @@ assert stopped["playing"] is False, stopped
 assert stopped["title"] == "", stopped
 assert stopped["station"] == "", stopped
 
+# Product #494: all supported redirect codes preserve ICY through each hop.
+# Relative, root-relative, network-path, query-only, and fragment references.
+for code, location, target in [
+    (301, base + "/stream", "/stream"),
+    (302, "../stream#not-on-wire", "/stream"),
+    (303, "/stream", "/stream"),
+    (307, base.removeprefix("http:") + "/stream", "/stream"),
+    (308, "?token=one&two=2", "/dir/start?token=one&two=2"),
+]:
+    requests.clear()
+    redirects.clear()
+    redirects["/dir/start"] = (code, location)
+    original = base + "/dir/start"
+    try:
+        call("play", {"url": original})
+        status = wait_for(lambda s: s["title"] == FIRST, "redirected ICY title")
+        assert status["station"] == STATION and status["url"] == original, status
+        assert [p for p, _ in requests] == ["/dir/start", target], requests
+        assert all(b"Icy-MetaData: 1\r\n" in r for _, r in requests), requests
+    finally:
+        call("stop")
+
+# Three redirects succeed; a fourth is never fetched. Loops are rejected
+# before issuing the repeated request. Bad Locations never become GET paths.
+negative = [
+    ({"/bad": (302, "/bad")}, ["/bad"]),
+    ({"/bad": (302, "/other"), "/other": (307, "/bad")}, ["/bad", "/other"]),
+    ({"/bad": (302, "#same")}, ["/bad"]),
+    ({"/bad": (302, None)}, ["/bad"]),
+    ({"/bad": (302, "")}, ["/bad"]),
+    ({"/bad": (302, "file:///etc/passwd")}, ["/bad"]),
+    ({"/bad": (302, "ftp://127.0.0.1/file")}, ["/bad"]),
+    ({"/bad": (302, "http://user@127.0.0.1/stream")}, ["/bad"]),
+    ({"/bad": (302, "/space in path")}, ["/bad"]),
+    ({"/bad": (302, "/" + "x" * 600)}, ["/bad"]),
+    ({"/bad": (304, "/stream")}, ["/bad"]),
+    ({"/bad": (302, "/hop1"), "/hop1": (302, "/hop2"),
+      "/hop2": (302, "/hop3"), "/hop3": (302, "/stream")},
+     ["/bad", "/hop1", "/hop2", "/hop3"]),
+]
+for routes, expected in negative:
+    redirects.clear()
+    redirects.update(routes)
+    requests.clear()
+    last_response.clear()
+    try:
+        call("play", {"url": base + "/bad"})
+        assert last_response.wait(2), routes
+        # Observe the first attempt before the existing 1s reconnect delay.
+        time.sleep(0.2)
+        status = call("status")
+        assert status["title"] == "" and status["station"] == "", status
+        assert [p for p, _ in requests] == expected, requests
+    finally:
+        call("stop")
+
+redirects.clear()
+redirects.update({"/three": (301, "/one"), "/one": (307, "/two"),
+                  "/two": (308, "/stream")})
+requests.clear()
+try:
+    call("play", {"url": base + "/three"})
+    wait_for(lambda s: s["title"] == FIRST, "three-hop redirect title")
+    assert [p for p, _ in requests] == ["/three", "/one", "/two", "/stream"]
+finally:
+    call("stop")
 server.shutdown()
-print("radiod icy metadata: ok")
+server.server_close()
+print("radiod icy metadata and bounded direct-stream redirects: ok")
 PY

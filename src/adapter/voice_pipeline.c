@@ -1015,6 +1015,11 @@ struct le_voice_pipeline *le_voice_pipeline_start(
         return NULL;
     }
     {
+        const char *boot = getenv("LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP");
+
+        le_voice_ns_set_bootstrap(&pipeline->ns, boot && strcmp(boot, "1") == 0);
+    }
+    {
         const char *override = getenv("LE_VOICE_STT_TIMEOUT_MS");
 
         if (override && override[0]) {

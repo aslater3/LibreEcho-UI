@@ -5,6 +5,7 @@
    their meaning and are not remapped. */
 html[data-ui-theme="setup"] body:not(.light){--bg:#090c12;--bg2:#0f131c;--panel:#121722;--panel2:#171d2a;--line:rgba(255,255,255,.1);--text:#f5f7fb;--muted:#9ba6b8;--green:#48d876;--green2:#2f9e55;background:radial-gradient(circle at 75% 15%,rgba(72,216,118,.08),transparent 32%),#090c12;color-scheme:dark}
 html[data-ui-theme="setup"] body:not(.light) .sidebar{border-right-color:rgba(255,255,255,.1);background:rgba(15,19,28,.92)}
+html[data-ui-theme="setup"] body:not(.light) .side-bottom{border-top-color:rgba(255,255,255,.1)}
 html[data-ui-theme="setup"] body:not(.light) .brand strong em{color:#48d876}
 html[data-ui-theme="setup"] body:not(.light) .brand-mark{border-color:#48d876;background:#121722}
 html[data-ui-theme="setup"] body:not(.light) .brand-mark span,html[data-ui-theme="setup"] body:not(.light) .brand-mark i,html[data-ui-theme="setup"] body:not(.light) .brand-mark b{border-color:#48d876}

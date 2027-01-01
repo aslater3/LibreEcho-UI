@@ -42,6 +42,8 @@ python3 tests/test_github_link_contract.py
 python3 tests/test_acoustic_events_placeholder.py
 python3 tests/test_acoustic_events_review_contract.py
 python3 tests/test_about_supported_devices.py
+make build/test-device-product
+./build/test-device-product
 python3 tests/test_setup_wifi_ui_contract.py
 sh tests/test_active_device_ping.sh
 sh tests/test_timezone_setup.sh
@@ -163,6 +165,7 @@ make build/test-sound-store build/test-event-sound
 ./build/test-audiod-review
 make build/test-audiod-lidar
 ./build/test-audiod-lidar
+python3 tests/run_radar_audio_qualification.py
 ./build/test-led-night-review
 ./build/test-button-settings
 ./build/test-alarm-time-consistency
@@ -296,6 +299,15 @@ sh tests/test_pr95_followups_contract.sh
 sh tests/test_setup_connectivity_contract.sh
 sh tests/test_voice_pipeline_restart_contract.sh
 sh tests/test_service_env_isolation_contract.sh
+sh tests/test_tts_threads.sh
+cc -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Wpedantic -Werror \
+    -DLE_SGEMM_HOST_TEST -Isrc/adapter/piper tests/test_sgemm_parity.c \
+    src/adapter/piper/kernel.c -o build/test-sgemm-parity
+./build/test-sgemm-parity
+cc -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Wpedantic -Werror \
+    -DLE_COL2IM_HOST_TEST -Isrc/adapter/piper tests/test_col2im_parity.c \
+    src/adapter/piper/portable.c -o build/test-col2im-parity
+./build/test-col2im-parity
 make build/test-service-cancel-linux
 ./build/test-service-cancel-linux
 make build/test-service-env-isolation
@@ -432,6 +444,15 @@ make build/test-voice-ns build/test-voice-pipeline-noise
 ./build/test-voice-pipeline-noise
 ./build/test-voice-reference
 ./build/test-voice-aec-guard
+make test-voice-front-end
+python3 tests/test_voice_front_end_profile.py
+if [ -n "${LE_TEST_D0_MODEL_DIR:-}" ]; then
+    : "${SHERPA_HOST_PREFIX:?set SHERPA_HOST_PREFIX for the D0 model test}"
+    timeout 120 python3 tests/test_stt_digital_start.py
+fi
+LE_VOICE_EXPERIMENTAL_NS_BOOTSTRAP=1 ./build/test-voice-pipeline-noise
+make build/test-agentd-clock
+./build/test-agentd-clock
 ./build/test-spoken-time
 ./build/test-timezone
 make build/test-voice-stream build/test-sttd build/test-llm-provider \
@@ -445,6 +466,11 @@ make build/test-voice-listening-feedback
 ./build/test-llm-http
 ./build/test-llm-store
 ./build/test-agentd
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections -Isrc -Isrc/adapter \
+    tests/test_agent_tts_budget.c src/adapter/voice_history.c src/json.c \
+    src/log.c -Wl,--gc-sections -pthread -o build/test-agent-tts-budget
+./build/test-agent-tts-budget
 # The voice-history clear/generation race: a clear during in-flight
 # recognition must not let the cleared transcript or failure reappear.
 make build/test-agentd-voice-history-race
@@ -461,6 +487,7 @@ make build/test-stop-intent
 python3 tests/test_stop_intent_integration.py
 ./build/test-voice-whisper
 ./build/test-voice-pipeline
+python3 tests/test_voice_handoff.py
 # Stop without the wake word (#405): the wake-free stop window in the pipeline,
 # then the real agent acting on it (timer, reply, chatter, remote STT guard).
 make build/test-voice-pipeline-stop-window build/mock-llm-curl
@@ -488,6 +515,13 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -o build/test-ttsd
 ./build/test-ttsd
+python3 tests/test_tts_continuity.py
+sh tests/test_tts_lookahead.sh
+sh tests/test_tts_natural.sh
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_tts_local_buffer.c src/log.c \
+    -pthread -lm -o build/test-tts-local-buffer
+./build/test-tts-local-buffer
 sh tests/test_timed.sh
 cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -Isrc -Isrc/adapter tests/test_timed_epoch.c src/log.c \
