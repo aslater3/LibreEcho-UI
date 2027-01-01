@@ -2,7 +2,7 @@
 #
 # LibreEcho Sendspin adapter — opt-in companion build entry point.
 #
-# This companion (the RC1 SDK fixture plus the C++20 native engine-sink bridge,
+# This companion (the SDK fixture plus the C++20 native engine-sink bridge,
 # src/adapter/sendspin/engine_sink.{h,cpp}) is an explicit *opt-in* C++20 target.
 # AGENTS.md documents the C++20 exception for the separately built Sendspin
 # companion in `src/adapter/sendspin/` and its entry point `src/adapter/sendspind.cpp`,
@@ -18,7 +18,7 @@
 # Configure (all dependency sources must be supplied, offline):
 #
 #   cmake -S ui/src/adapter/sendspin -B "$SENDSPIN_HOST_BUILD" \
-#     -DSENDSPIN_SDK_DIR="$SCRATCH/src/sendspin-cpp-<rc1-sha>" \
+#     -DSENDSPIN_SDK_DIR="$SCRATCH/src/sendspin-cpp-<sha>" \
 #     -DSENDSPIN_ARDUINOJSON_DIR="$SCRATCH/deps/ArduinoJson-<sha>" \
 #     -DSENDSPIN_MICRO_FLAC_DIR="$SCRATCH/deps/micro-flac-<sha>" \
 #     -DSENDSPIN_IXWEBSOCKET_DIR="$SCRATCH/deps/IXWebSocket-<sha>" \
@@ -67,6 +67,10 @@ set(SENDSPIN_ENABLE_COLOR      OFF CACHE BOOL "" FORCE)
 set(SENDSPIN_ENABLE_ARTWORK    OFF CACHE BOOL "" FORCE)
 set(SENDSPIN_ENABLE_VISUALIZER OFF CACHE BOOL "" FORCE)
 set(SENDSPIN_ENABLE_OPUS       OFF CACHE BOOL "" FORCE)  # PCM-only spike
+set(SENDSPIN_ENABLE_SOURCE     OFF CACHE BOOL "" FORCE)
+# The owner chooses between the two. A build may leave one out (-D...=OFF).
+set(SENDSPIN_ENABLE_CONTINUOUS_SYNC  ON CACHE BOOL "")
+set(SENDSPIN_ENABLE_WHOLE_FRAME_SYNC ON CACHE BOOL "")
 set(BUILD_EXAMPLES             OFF CACHE BOOL "" FORCE)
 set(SENDSPIN_BUILD_TESTS       OFF CACHE BOOL "" FORCE)  # we ship our own fixture
 
@@ -78,8 +82,10 @@ find_package(Threads REQUIRED)
 add_executable(sendspin_adapter_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_sendspin_sdk.cpp")
 
 # Reach the SDK's private headers (crypto/, platform/) and its own shared test
-# fixtures (lifecycle_test_fixtures.h and the helpers it includes).
+# fixtures (lifecycle_test_fixtures.h and the helpers it includes). Those include
+# GoogleTest for two macros, which tests/sendspin_sdk_shim supplies offline.
 target_include_directories(sendspin_adapter_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/sendspin_sdk_shim"
     "${SENDSPIN_SDK_DIR}/tests"
     "${SENDSPIN_SDK_DIR}/src"
 )
@@ -105,6 +111,7 @@ add_library(sendspin_volume_bridge STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../mdns_client.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../mdns_lease.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../adapter_client.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../json.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../log.c")
 target_include_directories(sendspin_volume_bridge PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -116,6 +123,13 @@ set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/../adapter_client.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../log.c" "${CMAKE_CURRENT_SOURCE_DIR}/../mdns_lease.c"
     PROPERTIES COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 
+# Keeps the state file readable for older LibreEcho versions. Uses the SDK's own
+# wiping helpers (src/platform) and the ArduinoJson the SDK is built with.
+add_library(sendspin_state_translation STATIC "${CMAKE_CURRENT_SOURCE_DIR}/state_translation.cpp")
+target_include_directories(sendspin_state_translation PRIVATE "${SENDSPIN_SDK_DIR}/src")
+target_link_libraries(sendspin_state_translation PUBLIC sendspin sendspin_volume_bridge)
+target_compile_options(sendspin_state_translation PRIVATE -Wall -Wextra)
+
 add_executable(sendspind
     "${CMAKE_CURRENT_SOURCE_DIR}/../sendspind.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/engine_sink.cpp"
@@ -123,7 +137,8 @@ add_executable(sendspind
 target_include_directories(sendspind PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(sendspind PRIVATE sendspin sendspin_volume_bridge Threads::Threads)
+target_link_libraries(sendspind PRIVATE sendspin sendspin_state_translation sendspin_volume_bridge
+    Threads::Threads)
 target_compile_definitions(sendspind PRIVATE SENDPIN_COMPANION_SDK=1)
 target_compile_options(sendspind PRIVATE -Wall -Wextra)
 
@@ -141,11 +156,13 @@ if(SENDSPIN_PLATFORM_DIR)
     target_compile_definitions(sendspin_engine_bridge PRIVATE _POSIX_C_SOURCE=200809L)
     target_link_libraries(sendspin_engine_bridge PUBLIC sendspin_volume_bridge Threads::Threads)
     foreach(pair "bridge;test_sendspin_bridge_sdk.cpp" "lifecycle;test_sendspin_sdk_lifecycle.cpp"
-                 "late_credit;test_sendspin_late_credit.cpp")
+                 "late_credit;test_sendspin_late_credit.cpp"
+                 "clock_conversion;test_sendspin_clock_conversion.cpp")
         list(GET pair 0 name)
         list(GET pair 1 source)
         add_executable(sendspin_${name}_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/${source}")
         target_include_directories(sendspin_${name}_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/sendspin_sdk_shim"
             "${SENDSPIN_SDK_DIR}/tests" "${SENDSPIN_SDK_DIR}/src"
             "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests")
         target_link_libraries(sendspin_${name}_tests PRIVATE sendspin_engine_bridge sendspin Threads::Threads)
@@ -153,14 +170,27 @@ if(SENDSPIN_PLATFORM_DIR)
         add_test(NAME sendspin_${name} COMMAND sendspin_${name}_tests)
         set_tests_properties(sendspin_${name} PROPERTIES TIMEOUT 60)
     endforeach()
-    add_executable(sendspin_persistence_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_sendspin_persistence.cpp")
-    target_include_directories(sendspin_persistence_tests PRIVATE "${SENDSPIN_SDK_DIR}/src")
-    target_link_libraries(sendspin_persistence_tests PRIVATE sendspin_volume_bridge sendspin Threads::Threads)
-    target_compile_options(sendspin_persistence_tests PRIVATE -Wall -Wextra)
-    add_test(NAME sendspin_persistence COMMAND sendspin_persistence_tests)
-    set_tests_properties(sendspin_persistence PROPERTIES TIMEOUT 60)
+    # Runs the SDK's private accounting steps on the test thread (see its header).
+    add_executable(sendspin_discarded_audio_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_sendspin_discarded_audio.cpp")
+    target_include_directories(sendspin_discarded_audio_tests PRIVATE
+        "${SENDSPIN_SDK_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests")
+    target_link_libraries(sendspin_discarded_audio_tests PRIVATE sendspin_engine_bridge sendspin
+        Threads::Threads)
+    target_compile_options(sendspin_discarded_audio_tests PRIVATE -Wall -Wextra -fno-access-control)
+    add_test(NAME sendspin_discarded_audio COMMAND sendspin_discarded_audio_tests)
+    set_tests_properties(sendspin_discarded_audio PROPERTIES TIMEOUT 60)
+    foreach(name persistence state_translation)
+        add_executable(sendspin_${name}_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_sendspin_${name}.cpp")
+        target_include_directories(sendspin_${name}_tests PRIVATE "${SENDSPIN_SDK_DIR}/src")
+        target_link_libraries(sendspin_${name}_tests PRIVATE sendspin_state_translation sendspin Threads::Threads)
+        target_compile_options(sendspin_${name}_tests PRIVATE -Wall -Wextra)
+        add_test(NAME sendspin_${name} COMMAND sendspin_${name}_tests)
+        set_tests_properties(sendspin_${name} PROPERTIES TIMEOUT 60)
+    endforeach()
     add_executable(sendspin_engine_sdk_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test_sendspin_engine_sdk.cpp")
     target_include_directories(sendspin_engine_sdk_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/sendspin_sdk_shim"
         "${SENDSPIN_SDK_DIR}/tests" "${SENDSPIN_SDK_DIR}/src")
     target_link_libraries(sendspin_engine_sdk_tests PRIVATE sendspin_engine_bridge sendspin Threads::Threads)
     target_compile_options(sendspin_engine_sdk_tests PRIVATE -Wall -Wextra)

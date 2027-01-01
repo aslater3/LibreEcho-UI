@@ -325,7 +325,7 @@ test-peer-settings:
 test-sendspin-contract:
 	python3 tests/test_sendspin_adapter_contract.py
 
-# Opt-in heavy lane: builds the real pinned Sendspin RC1 SDK + the adapter fixture
+# Opt-in heavy lane: builds the real pinned Sendspin SDK + the adapter fixture
 # through the reviewed ARMHF runtime. Selected explicitly (SENDSPIN_PLATFORM_DIR);
 # fails closed when its pinned inputs are not provisioned. Never part of `make test`.
 .PHONY: test-sendspin-sdk
@@ -341,6 +341,13 @@ test-sendspin-sdk:
 .PHONY: test-sendspin-interop
 test-sendspin-interop:
 	SENDSPIN_PLATFORM_DIR="$(SENDSPIN_PLATFORM_DIR)" SENDSPIN_ARCHIVE_DIR="$(SENDSPIN_ARCHIVE_DIR)" SENDSPIN_SERVER_PYTHON="$(SENDSPIN_SERVER_PYTHON)" python3 -B tests/test_sendspin_interop.py
+
+# Ten minutes with a clock of its own in each player, at the SDK's default soft
+# sync. Whole frames leave errors below 26 us in each player uncorrected and
+# would miss the bound. Opt-in: it takes ten minutes and a quiet machine.
+.PHONY: test-sendspin-interop-long
+test-sendspin-interop-long:
+	SENDSPIN_PLATFORM_DIR="$(SENDSPIN_PLATFORM_DIR)" SENDSPIN_ARCHIVE_DIR="$(SENDSPIN_ARCHIVE_DIR)" SENDSPIN_SERVER_PYTHON="$(SENDSPIN_SERVER_PYTHON)" python3 -B tests/test_sendspin_interop.py --long
 
 .PHONY: test-sendspin-host test-sendspin-host-sanitize
 test-sendspin-host:
@@ -394,6 +401,8 @@ test-sendspin-sink:
 	$(BUILD)/test-sendspin-control
 	$(CROSS_COMPILE)$(CXX) $(SENDPIN_CXXFLAGS) -Isrc/adapter/sendspin tests/test_sendspin_lead_policy.cpp $(SENDPIN_LDLIBS) -o $(BUILD)/test-sendspin-lead-policy
 	$(BUILD)/test-sendspin-lead-policy
+	$(CROSS_COMPILE)$(CXX) $(SENDPIN_CXXFLAGS) -Isrc/adapter/sendspin tests/test_sendspin_network_readiness.cpp $(SENDPIN_LDLIBS) -o $(BUILD)/test-sendspin-network-readiness
+	$(BUILD)/test-sendspin-network-readiness
 	$(BUILD)/test-sendspin-late-credit
 	$(BUILD)/test-sendspin-sink
 	$(BUILD)/test-sendspin-lifecycle

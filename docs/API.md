@@ -3356,7 +3356,17 @@ other methods return `405`.
     "time_synced": true,
     "volume": 64,
     "muted": false,
-    "server": "Music Assistant"
+    "unpaired_access": false,
+    "server": "Music Assistant",
+    "sync_error_us": null,
+    "clock_uncertainty_us": null,
+    "clock_round_trip_us": null,
+    "correction_ppm": null,
+    "hard_syncs": null,
+    "underruns": null,
+    "clipped_samples": null,
+    "soft_sync": "continuous",
+    "soft_sync_methods": ["continuous", "whole_frame"]
   },
   "error": null
 }
@@ -3372,6 +3382,37 @@ server's JSON-escaped name or `null`, and `paired` is true when that server
 connected with a stored pairing. `unpaired_access` is the play-without-pairing
 choice (see `PUT /api/v1/sendspin/unpaired-access`); it is kept while the player
 is stopped. Status never contains pairing material.
+
+`soft_sync` is the method the player uses from its next stream on to close small
+sync errors, `continuous` or `whole_frame` (see
+`PUT /api/v1/sendspin/soft-sync`). While the player is stopped it is the stored
+choice, or `null` when none was ever made. It is also `null` when the stored
+choice cannot be read (the player then starts with its default) and when the
+installed player is too old to report it. `soft_sync_methods` lists the methods
+this player has; it is `null` while the player is not running and when it is too
+old to report them.
+
+Seven fields say how well the player keeps in time with the server while it plays:
+
+| Field | Unit | Meaning |
+|---|---|---|
+| `sync_error_us` | microseconds, integer | How far the audio judged last was off before it was corrected. Positive: this player runs ahead of the server; negative: it lags |
+| `correction_ppm` | parts per million, three decimals | How much the player stretches or shortens the audio to close that error and to make up for its clocks' drift. Positive: it makes the audio longer, which slows playback down; negative: shorter. `continuous` does so by resampling, `whole_frame` by inserting and dropping single frames. In sync it stays near the drift, not at 0; while a hard correction runs it is 0 |
+| `hard_syncs` | count | Losses of sync in this stream: an error of more than 5 ms that was corrected at once, with silence or by skipping late audio. Each counts once until playback is back in sync or the output runs dry again. Aligning at the start or after a seek does not count |
+| `underruns` | count | Times the output ran dry in this stream, so that audio played more than 5 ms later than the audio before it reached. Some take a quarter of a second to be counted, and silences too close together to tell apart count as one. Most of them are a loss of sync as well and then appear in both counts, once in each |
+| `clipped_samples` | count | Samples of this stream, over both channels, that `continuous` wrote at full scale because the resampled audio went past it there. More than a few now and then mean that the audio needs headroom. `whole_frame` clips nothing, so it stays 0 |
+| `clock_uncertainty_us` | microseconds, integer, never negative | Standard deviation of the player's estimate of the server's clock. A network path that is slower one way than the other shifts the clock without showing here |
+| `clock_round_trip_us` | microseconds, integer, never negative | Round trip to the server in the latest clock measurement, without the server's time to answer. A measurement is the fastest of a few exchanges, so a typical round trip is longer |
+
+All seven are `null` while no stream runs, and when the installed player is too
+old to report them; `clipped_samples` also when the player was built without
+`continuous`. In a running stream the two clock fields are `null` until the
+clock has been measured, and the other five until the first audio is aligned, at
+the start and again after a seek. The three counts start from 0 with each stream
+and go on across a seek. 0 is always a measured value.
+
+The error is measured against what the output reports as played. A delay it does
+not report, such as that of an external amplifier, is not in it.
 
 Sendspin volume is the device volume: a server volume change is applied like
 the volume buttons, and local changes are reported back to the server. A
@@ -3412,6 +3453,40 @@ running. Requires authentication and the CSRF header.
 
 The pending-approval queue (holding a first connection from a new server until
 the owner approves it) is not part of this setting and is not implemented yet.
+
+#### PUT /api/v1/sendspin/soft-sync
+
+Sets how the player closes small sync errors. Body:
+`{ "method": "continuous" }` or `{ "method": "whole_frame" }`. `continuous`
+resamples all audio by a few parts per million, so that no error is left alone;
+it is the default. `whole_frame` inserts and drops single frames, which takes far
+less CPU time, but leaves an error of about a frame. Set both speakers of a
+stereo pair to the same method.
+
+The supervisor stores the choice and hands it to the running player, which uses
+it from the next stream on. A server can keep one stream across a seek and from
+one track to the next; the choice then applies once playback has been stopped
+and started again. The player is not restarted, so the stream that is playing
+and the player's estimate of the server's clock are kept. When the choice cannot
+be stored or the player refuses it, the earlier one stays. When the player does
+not confirm it within a second, the new one stays stored, because the player may
+follow it all the same; it applies from the player's next start at the latest,
+and `GET /api/v1/sendspin` names the method in use.
+
+A player from an older audio payload does not know the choice and runs without
+it. The choice stays stored and applies again with a newer payload.
+Requires authentication and the CSRF header.
+
+**Response:**
+```json
+{ "ok": true, "data": { "soft_sync": "whole_frame" }, "error": null }
+```
+
+- **400** — `method` is missing or is neither of the two.
+- **409** — Sendspin is disabled, or the installed player does not have the method.
+- **501** — this image has no Sendspin player.
+- **503** — the player is not running yet, the choice could not be changed, or it
+  is saved but the player has not confirmed it. The message says which.
 
 #### POST /api/v1/sendspin/unpair
 

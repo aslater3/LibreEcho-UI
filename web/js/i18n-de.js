@@ -132,5 +132,10 @@ window.LeI18n.register('de', 'Deutsch', {
  'bt.wall_clock.help': 'Zeigt die Uhrzeit sowie deine Timer, Wecker und Erinnerungen auf einer gekoppelten Echo Wall Clock an. Kopple die Uhr, während ihr Licht gelb blinkt.',
  'bt.wall_clock.resync': 'Uhrzeit neu stellen',
  'bt.wall_clock.saved': 'Echo-Wall-Clock-Einstellung gespeichert',
- 'bt.wall_clock.resyncing': 'Die Uhr stellt ihre Zeiger neu (etwa 3 Minuten)'
+ 'bt.wall_clock.resyncing': 'Die Uhr stellt ihre Zeiger neu (etwa 3 Minuten)',
+ 'sendspin.soft_sync': 'Gleichlauf',
+ 'sendspin.soft_sync.continuous': 'Stufenlos (empfohlen)',
+ 'sendspin.soft_sync.whole_frame': 'Sparsam',
+ 'sendspin.soft_sync.help': 'Gilt, sobald die Wiedergabe neu startet. Bei einem Stereo-Paar beide Lautsprecher gleich einstellen.',
+ 'sendspin.soft_sync.saved': 'Gleichlauf-Einstellung gespeichert'
 });

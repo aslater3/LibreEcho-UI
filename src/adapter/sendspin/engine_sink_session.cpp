@@ -3,7 +3,7 @@
  *
  * Thread safety: every public op takes `mu_` and holds it for the whole op,
  * including the EngineSink call it drives, so the SDK's two threads (sync-task
- * on_audio_write, main-loop lifecycle/feedback) can never observe or produce a
+ * on_audio_output, main-loop lifecycle/feedback) can never observe or produce a
  * half-applied transition. Lock order is always mu_ -> sink_.mu.
  */
 
@@ -152,8 +152,9 @@ SinkResult EngineSinkSession::stop_stream(bool* completed_out) {
     return r;
 }
 
-SinkResult EngineSinkSession::cancel_stream() {
+SinkResult EngineSinkSession::cancel_stream(EngineSinkTiming* final_progress) {
     std::lock_guard<std::mutex> guard(mu_);
+    if (final_progress != nullptr) *final_progress = EngineSinkTiming{};
     if (state_ == SessionState::Lost) {
         // The dropped generation is already gone on the engine; just fence the
         // session so no re-arm happens for the ended/cancelled stream.
@@ -162,7 +163,7 @@ SinkResult EngineSinkSession::cancel_stream() {
     }
     const uint32_t timeout = clamp(config_.control_timeout_ms,
                                    kSessionMaxOpTimeoutMs);
-    SinkResult r = sink_.cancel(timeout);
+    SinkResult r = sink_.cancel(timeout, final_progress);
     if (r == SinkResult::Ok) {
         state_ = SessionState::Fenced;
     } else if (r == SinkResult::NotConnected || r == SinkResult::Closed) {
@@ -243,7 +244,7 @@ SinkResult EngineSinkSession::rearm_stream() {
         if (rearm_failures_ < kRearmMaxFailures) {
             rearm_failures_ = kRearmMaxFailures;
             std::fprintf(stderr,
-                         "sendspind: engine re-arm timed out after %u attempt(s); waiting for the next stream start\n",
+                         "sendspind: engine re-arm timed out after %u attempt(s); waiting for the next stream start or seek\n",
                          static_cast<unsigned>(rearm_attempts_));
         }
         return SinkResult::NotOpen;
@@ -267,7 +268,7 @@ SinkResult EngineSinkSession::rearm_stream() {
         ++rearm_failures_;
         if (rearm_failures_ >= kRearmMaxFailures) {
             std::fprintf(stderr,
-                         "sendspind: engine re-arm failed %u time(s) (last=%d, err=%u); waiting for the next stream start\n",
+                         "sendspind: engine re-arm failed %u time(s) (last=%d, err=%u); waiting for the next stream start or seek\n",
                          static_cast<unsigned>(rearm_failures_), static_cast<int>(r),
                          static_cast<unsigned>(sink_.last_error()));
         }

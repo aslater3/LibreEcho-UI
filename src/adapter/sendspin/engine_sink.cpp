@@ -54,6 +54,14 @@ bool engine_dropped_generation(uint32_t status) {
            status == LE_AUDIO_SINK_ERR_STALE_EPOCH;
 }
 
+// Whether an ERROR payload refuses a message of another type than `type`. One
+// that names no message (0) does not say so.
+bool refuses_other_than(uint32_t type, const uint8_t* pl, uint32_t len) {
+    if (len != LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES) return false;
+    const uint32_t refused = le_audio_sink_get_u32(pl + 12);
+    return refused != 0 && refused != type;
+}
+
 // Upper bound on datagrams skipped while waiting for one awaited reply. The
 // wait itself is bounded by its deadline; this only stops a flooding peer.
 constexpr int kMaxReplyDatagrams = 256;
@@ -388,6 +396,10 @@ SinkResult EngineSink::open(uint32_t generation, uint32_t timeout_ms) {
             return r;
         }
         if (type == LE_AUDIO_SINK_TYPE_ERROR) {
+            // Refusing a message sent before the OPEN says nothing about the OPEN.
+            if (take_data_refusal_locked(pl, len) ||
+                refuses_other_than(LE_AUDIO_SINK_TYPE_OPEN, pl, len))
+                continue;
             inflight_open_generation_ = 0;
             if (len >= 4) last_error_ = le_audio_sink_get_u32(pl);
             last_result_ = SinkResult::Rejected;
@@ -486,6 +498,19 @@ SinkResult EngineSink::pending_credit_locked(const uint8_t* pl, uint32_t len) {
     capacity_bound_ = le_audio_sink_get_u32(pl + 24);
     capacity_bound_known_ = true;
     return SinkResult::Ok;
+}
+
+bool EngineSink::take_data_refusal_locked(const uint8_t* pl, uint32_t len) {
+    if (pending_frames_ == 0 || pending_ready_ || len != LE_AUDIO_SINK_ERROR_PAYLOAD_BYTES ||
+        le_audio_sink_get_u32(pl + 12) != LE_AUDIO_SINK_TYPE_DATA)
+        return false;
+    last_error_ = le_audio_sink_get_u32(pl);
+    pending_frames_ = 0;  // explicit rejection: no frames were accepted
+    if (last_error_ == LE_AUDIO_SINK_ERR_CAPACITY) {
+        capacity_bound_ = 0;
+        capacity_bound_known_ = true;
+    }
+    return true;
 }
 
 SinkResult EngineSink::await_pending_locked(int64_t deadline) {
@@ -730,8 +755,9 @@ SinkResult EngineSink::finish(uint64_t exact_total_frames, uint32_t timeout_ms,
     return last_result_;
 }
 
-SinkResult EngineSink::cancel(uint32_t timeout_ms) {
+SinkResult EngineSink::cancel(uint32_t timeout_ms, EngineSinkTiming* final_progress) {
     std::lock_guard<std::mutex> guard(mu_);
+    if (final_progress != nullptr) *final_progress = EngineSinkTiming{};
     if (!connected_) {
         last_result_ = SinkResult::NotConnected;
         return last_result_;
@@ -749,8 +775,20 @@ SinkResult EngineSink::cancel(uint32_t timeout_ms) {
 
     const int64_t deadline = now_us() + static_cast<int64_t>(timeout_ms) * 1000;
     drain_stale_locked();  // a CANCEL fences everything still owed to us
-    SinkResult r = send_datagram(LE_AUDIO_SINK_TYPE_CANCEL, payload,
-                                 sizeof(payload), deadline);
+    SinkResult r = SinkResult::Ok;
+    if (final_progress != nullptr) {
+        // Back to back with the CANCEL, so that the engine reads both before it
+        // moves more audio from its queue to the hardware.
+        uint8_t request[LE_AUDIO_SINK_PROGRESS_REQ_PAYLOAD_BYTES];
+        le_audio_sink_put_u32(request + 0, epoch_);
+        le_audio_sink_put_u32(request + 4, generation_);
+        r = send_datagram(LE_AUDIO_SINK_TYPE_PROGRESS_REQ, request, sizeof(request), deadline);
+        if (r != SinkResult::Ok) {
+            last_result_ = r;
+            return r;
+        }
+    }
+    r = send_datagram(LE_AUDIO_SINK_TYPE_CANCEL, payload, sizeof(payload), deadline);
     if (r != SinkResult::Ok) {
         last_result_ = r;
         return r;
@@ -765,7 +803,19 @@ SinkResult EngineSink::cancel(uint32_t timeout_ms) {
             last_result_ = r;
             return r;
         }
+        if (type == LE_AUDIO_SINK_TYPE_PROGRESS && final_progress != nullptr) {
+            // The last one counts: an answer to an earlier request may come first.
+            EngineSinkTiming progress{};
+            if (parse_progress_locked(pl, len, &progress) == SinkResult::Ok)
+                *final_progress = progress;
+            continue;
+        }
         if (type == LE_AUDIO_SINK_TYPE_ERROR) {
+            // Refusing the progress request, or a DATA sent before, says nothing
+            // about the CANCEL.
+            if (take_data_refusal_locked(pl, len) ||
+                refuses_other_than(LE_AUDIO_SINK_TYPE_CANCEL, pl, len))
+                continue;
             if (len >= 4) last_error_ = le_audio_sink_get_u32(pl);
             last_result_ = SinkResult::Rejected;
             return last_result_;
@@ -860,6 +910,11 @@ SinkResult EngineSink::progress(EngineSinkTiming* out, uint32_t timeout_ms) {
             return r;
         }
         if (type == LE_AUDIO_SINK_TYPE_ERROR) {
+            // The refusal of a DATA whose write gave up waiting. It has to be
+            // taken here: no second answer comes, and every later write would
+            // wait for one.
+            if (take_data_refusal_locked(pl, len) && !engine_dropped_generation(last_error_))
+                continue;
             if (len >= 4) last_error_ = le_audio_sink_get_u32(pl);
             last_result_ = SinkResult::Rejected;
             if (engine_dropped_generation(last_error_)) lose_stream_locked();

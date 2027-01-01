@@ -49,10 +49,10 @@ class ObservedListener : public SdkPlayerListener {
 public:
     using SdkPlayerListener::SdkPlayerListener;
     std::atomic<uint64_t> nonzero_bytes{0};
-    size_t on_audio_write(uint8_t* data,size_t length,uint32_t timeout_ms) override {
-        const auto accepted=SdkPlayerListener::on_audio_write(data,length,timeout_ms);
+    size_t on_audio_output(std::span<const uint8_t> pcm,const AudioFormat& format,uint32_t timeout_ms) override {
+        const auto accepted=SdkPlayerListener::on_audio_output(pcm,format,timeout_ms);
         uint64_t count=0;
-        for(size_t i=0;i<accepted;++i) if(data[i]!=0) ++count;
+        for(size_t i=0;i<accepted;++i) if(pcm[i]!=0) ++count;
         nonzero_bytes.fetch_add(count);
         return accepted;
     }
@@ -166,7 +166,7 @@ int main(int argc,char** argv) {
         static_cast<unsigned long long>(listener.report_count()));
     REQUIRE(pump(client,listener,[&]{return listener.reported_frames()>0;},3000),
             "physical-cursor feedback from real engine timing ledger");
-    REQUIRE(server.send_app_json(R"({"type":"stream/end"})"),"SDK natural stream/end");
+    REQUIRE(server.send_app_json(R"({"type":"stream/end","payload":{}})"),"SDK natural stream/end");
     REQUIRE(pump(client,listener,[&]{return listener.stream_ends()!=0;},3000),"typed natural end delivered");
     REQUIRE(!session.streaming(),"natural end fenced further SDK writes");
     bool completed=pump(client,listener,[&]{

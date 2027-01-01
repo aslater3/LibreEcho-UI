@@ -17,6 +17,9 @@
  *     the same directory, fsync, rename and directory fsync, so a reader
  *     sees the old or the new state, never a torn one. Temporaries left by a
  *     crash are removed on open.
+ *   * The blobs and the file text hold the player's keys, so every buffer of
+ *     them is overwritten before it is freed. load() hands out a plain copy;
+ *     wiping that one is up to the caller.
  *
  * No Sendspin SDK dependency; exercised by the dependency-free companion lane.
  */
@@ -26,12 +29,30 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace libreecho::sendspin {
+
+// Allocates like std::allocator and overwrites each block before freeing it. The
+// writes are volatile, so the compiler cannot drop them.
+template <typename T>
+struct WipingAllocator {
+    using value_type = T;
+    WipingAllocator() = default;
+    template <typename U>
+    WipingAllocator(const WipingAllocator<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T))); }
+    void deallocate(T* p, size_t n) {
+        volatile auto* bytes = reinterpret_cast<volatile unsigned char*>(p);
+        for (size_t i = 0; i < n * sizeof(T); ++i) bytes[i] = 0;
+        ::operator delete(p);
+    }
+    bool operator==(const WipingAllocator&) const { return true; }
+};
 
 class BlobStore {
 public:
@@ -48,15 +69,19 @@ public:
     static bool valid_key(const std::string& key);
 
     std::optional<std::vector<uint8_t>> load(const std::string& key) const;
+    // False when the change was not made or may not survive a power cut: the last
+    // step, syncing the directory, can fail after the new file is in place. The
+    // store always matches the file.
     bool save(const std::string& key, const uint8_t* data, size_t length);
     bool erase(const std::string& key);
 
     const std::string& path() const { return path_; }
 
 private:
-    using Blobs = std::map<std::string, std::vector<uint8_t>>;
+    using Blob = std::vector<uint8_t, WipingAllocator<uint8_t>>;
+    using Blobs = std::map<std::string, Blob>;
     BlobStore(std::string path, Blobs blobs) : path_(std::move(path)), blobs_(std::move(blobs)) {}
-    bool write(const Blobs& blobs) const;
+    bool replace(Blobs next);
     std::string path_;
     Blobs blobs_;
 };

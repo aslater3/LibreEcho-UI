@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "adapter/soft_sync.h"
+
 #define LE_TEXT 64
 #define LE_MAX_WIFI 12
 #define LE_MAX_LOGS 128
@@ -167,6 +169,8 @@ struct le_airplay_state {
     char playback_state[24], source[32];
     char title[LE_MEDIA_TEXT+1], artist[LE_MEDIA_TEXT+1], album[LE_MEDIA_TEXT+1];
 };
+/* A figure its source may have no value for, which a zero could not say. */
+struct le_optional_number { int known; long long value; };
 /* Sendspin player (Music Assistant multiroom). installed/enabled/running come
    from the audio controller; the rest from the player itself and are false
    or empty when it is not running. Pairing secrets are never part of this. */
@@ -176,7 +180,17 @@ struct le_sendspin_state {
     int volume, muted;
     /* Owner's "play without pairing" choice (off by default). */
     int unpaired_access;
-    char server[64];
+    char server[65]; /* a name in Sendspin has at most 64 bytes of UTF-8 */
+    /* How well the player is in sync (docs/API.md, GET /api/v1/sendspin): unknown
+       without a stream, before the first audio is judged, without a measured
+       clock, and from a sendspind that does not report them. */
+    struct le_optional_number sync_error_us, correction_ppb, hard_syncs, underruns;
+    struct le_optional_number clipped_samples, clock_uncertainty_us, clock_round_trip_us;
+    /* How the player closes small sync errors, from its next stream on: one
+       LE_SOFT_SYNC_* bit, 0 when unknown or when the owner's choice cannot be
+       read. The methods it has: their bits, 0 when it is not running or does
+       not say. */
+    int soft_sync, soft_sync_methods;
 };
 /* What radiod is doing. title and station are whatever the stream said about
    itself over ICY; both are empty when it said nothing, and nothing here
@@ -248,13 +262,19 @@ int le_bluetooth_clock_resync(struct le_backend*);
 /* Turn Echo Wall Clock hosting on or off; btd keeps the choice on /data. */
 int le_bluetooth_set_wall_clock(struct le_backend*,int);
 int le_get_airplay_state(struct le_backend*,struct le_airplay_state*); int le_set_airplay_enabled(struct le_backend*,int);
-int le_get_sendspin_state(struct le_backend*,struct le_sendspin_state*); int le_set_sendspin_enabled(struct le_backend*,int);
+int le_get_sendspin_state(struct le_backend*,struct le_sendspin_state*);
+/* The installed of le_sendspin_state, without asking the player, which may hang. */
+int le_get_sendspin_installed(struct le_backend*,int*);
+int le_set_sendspin_enabled(struct le_backend*,int);
 /* The player's pairing token, for the authenticated pairing flow only. */
 int le_sendspin_pairing_token(struct le_backend*,char*,size_t);
 /* Forget every paired server; the player restarts with a new pairing token. */
 int le_sendspin_reset_pairing(struct le_backend*);
 /* Owner's "play without pairing" choice; the player restarts to apply it. */
 int le_set_sendspin_unpaired(struct le_backend*,int);
+/* Owner's soft sync method, one LE_SOFT_SYNC_* bit; the player keeps running.
+   LE_BUSY: stored, but the player did not confirm it. */
+int le_set_sendspin_soft_sync(struct le_backend*,int);
 int le_get_playback_state(struct le_backend*,struct le_playback_state*);
 int le_get_timers(struct le_backend*,struct le_timer_list*); int le_add_timer(struct le_backend*,int,const char*,unsigned*); int le_cancel_timer(struct le_backend*,unsigned); int le_dismiss_timers(struct le_backend*,int*); int le_add_alarm(struct le_backend*,long long,const char*,unsigned*); int le_add_repeat_alarm(struct le_backend*,int,int,unsigned,const char*,unsigned*); int le_snooze_timers(struct le_backend*,int*); int le_add_reminder(struct le_backend*,int,int,unsigned,const char*,unsigned*); int le_get_alarm_sunrise(struct le_backend*,int*); int le_set_alarm_sunrise(struct le_backend*,int);
 int le_reboot(struct le_backend*); int le_reboot_bootloader(struct le_backend*); int le_shutdown(struct le_backend*); int le_factory_reset(struct le_backend*);

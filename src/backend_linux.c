@@ -523,6 +523,10 @@ static int adapter_command_timeout(const char *socket_path, const char *command,
         if (!strcmp(response, "time out of range"))
             return LE_INVALID;
     }
+    if (rc == LE_ADAPTER_ERR_REJECTED && command && response &&
+        !strcmp(command, "set_sendspin_soft_sync") &&
+        !strcmp(response, LE_SOFT_SYNC_UNCONFIRMED))
+        return LE_BUSY;
     /*
      * The recovery secret commands carry a semantic refusal from networkd --
      * "recovery password is unavailable in this mode" while the captive AP
@@ -3052,13 +3056,40 @@ static int airplay_set(struct le_backend *b, int enabled)
     return adapter_json_command(LE_ADAPTER_AIRPLAY_SOCK, "set_enabled", args);
 }
 
-/* The Sendspin player's own control socket (status and pairing token). */
-#define LE_SENDSPIN_SOCK "/run/libreecho/sendspin.sock"
+/* null and a missing field alike leave the figure unknown, and so does what is no
+   integer from lo to hi. */
+static void read_optional_number(const char *response, const char *key,
+                                 long long lo, long long hi,
+                                 struct le_optional_number *o)
+{
+    long long value;
+    if (json_get_int64(response, key, &value) == 1 && value >= lo && value <= hi) {
+        o->known = 1;
+        o->value = value;
+    }
+}
+
+static int read_soft_sync_methods(const char *response)
+{
+    const char *list, *found;
+    char name[24];
+    size_t size, i;
+    int methods = 0;
+    if (json_get_array_top_level(response, "soft_sync_methods", &list, &size) != 1)
+        return 0;
+    for (i = 0; i < LE_SOFT_SYNC_COUNT; ++i) {
+        snprintf(name, sizeof(name), "\"%s\"", le_soft_sync_names[i]);
+        found = strstr(list, name);
+        if (found && found < list + size)
+            methods |= 1 << i;
+    }
+    return methods;
+}
 
 static int sendspin(struct le_backend *b, struct le_sendspin_state *o)
 {
-    char response[LE_ADAPTER_MSG_MAX];
-    int rc;
+    char response[LE_ADAPTER_MSG_MAX], method[16];
+    int rc, stored;
     (void)b;
     memset(o, 0, sizeof(*o));
     rc = adapter_command(LE_ADAPTER_AIRPLAY_SOCK, "status", NULL,
@@ -3070,6 +3101,10 @@ static int sendspin(struct le_backend *b, struct le_sendspin_state *o)
     (void)json_get_bool(response, "sendspin_running", &o->running);
     /* The owner's setting is kept by the supervisor, so it reads even while stopped. */
     (void)json_get_bool(response, "sendspin_unpaired_access", &o->unpaired_access);
+    /* So is the soft sync method: no field before the first choice, null when it cannot be read. */
+    stored = json_get_string(response, "sendspin_soft_sync", method, sizeof(method));
+    if (stored == 1)
+        o->soft_sync = le_soft_sync_method(method);
     if (!o->running ||
         adapter_command(LE_SENDSPIN_SOCK, "status", NULL, response,
                         sizeof(response)) != LE_OK)
@@ -3086,8 +3121,34 @@ static int sendspin(struct le_backend *b, struct le_sendspin_state *o)
         (void)json_get_string(response, "trust", trust, sizeof(trust));
         (void)json_get_string(response, "server", o->server, sizeof(o->server));
         o->paired = o->connected && !strcmp(trust, "paired");
+        read_optional_number(response, "sync_error_us", LLONG_MIN, LLONG_MAX, &o->sync_error_us);
+        read_optional_number(response, "correction_ppb", INT_MIN, INT_MAX, &o->correction_ppb);
+        read_optional_number(response, "hard_syncs", 0, UINT32_MAX, &o->hard_syncs);
+        read_optional_number(response, "underruns", 0, UINT32_MAX, &o->underruns);
+        read_optional_number(response, "clipped_samples", 0, UINT32_MAX, &o->clipped_samples);
+        read_optional_number(response, "clock_uncertainty_us", 0, LLONG_MAX, &o->clock_uncertainty_us);
+        read_optional_number(response, "clock_round_trip_us", 0, LLONG_MAX, &o->clock_round_trip_us);
+        o->soft_sync_methods = read_soft_sync_methods(response);
+        /* A player without the stored method runs with another one, and one too old for
+         * the choice does not name any. */
+        if (stored >= 0)
+            o->soft_sync = json_get_string(response, "soft_sync", method, sizeof(method)) == 1
+                               ? le_soft_sync_method(method) : 0;
     }
     return LE_OK;
+}
+
+static int sendspin_installed(struct le_backend *b, int *o)
+{
+    char response[LE_ADAPTER_MSG_MAX];
+    int rc;
+    (void)b;
+    *o = 0;
+    rc = adapter_command(LE_ADAPTER_AIRPLAY_SOCK, "status", NULL,
+                         response, sizeof(response));
+    if (rc == LE_OK)
+        (void)json_get_bool(response, "sendspin_available", o);
+    return rc;
 }
 
 static int sendspin_set(struct le_backend *b, int enabled)
@@ -3131,6 +3192,18 @@ static int sendspin_set_unpaired(struct le_backend *b, int enabled)
         return LE_INVALID;
     snprintf(args, sizeof(args), "{\"enabled\":%s}", enabled ? "true" : "false");
     return adapter_json_command(LE_ADAPTER_AIRPLAY_SOCK, "set_sendspin_unpaired", args);
+}
+
+static int sendspin_set_soft_sync(struct le_backend *b, int method)
+{
+    const char *name = le_soft_sync_name(method);
+    char args[40], response[LE_ADAPTER_MSG_MAX];
+    (void)b;
+    if (!name)
+        return LE_INVALID;
+    snprintf(args, sizeof(args), "{\"method\":\"%s\"}", name);
+    return adapter_command(LE_ADAPTER_AIRPLAY_SOCK, "set_sendspin_soft_sync", args,
+                           response, sizeof(response));
 }
 
 static int playback(struct le_backend *b, struct le_playback_state *o)
@@ -3743,7 +3816,9 @@ static const struct le_backend_ops ops = {
     do_not_disturb,
     owner_eq, speaker_boost,
     led_listening_direction,
-    duck_percent
+    duck_percent,
+    sendspin_set_soft_sync,
+    sendspin_installed
 };
 
 int le_linux_create(struct le_backend *b, const char *cfg)

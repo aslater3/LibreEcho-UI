@@ -2735,7 +2735,7 @@
      "Integrations"
     ],
     "summary": "Read Sendspin player status",
-    "description": "Status of the Sendspin player (Music Assistant multiroom). installed: the audio feature carries the player; enabled: integrations bit 64; state is unavailable, disabled, starting, waiting (listening and discoverable, no server), connected or playing. listening, discoverable, connected, paired, streaming and time_synced come from the running player; volume is null while it is not running; unpaired_access is the owner's play-without-pairing choice (off by default), kept even while the player is stopped; server is the connected server's JSON-escaped name or null. Never contains pairing material. Read-only; other methods receive 405.",
+    "description": "Status of the Sendspin player (Music Assistant multiroom). installed: the audio feature carries the player; enabled: integrations bit 64; state is unavailable, disabled, starting, waiting (listening and discoverable, no server), connected or playing. listening, discoverable, connected, paired, streaming and time_synced come from the running player; volume is null while it is not running; unpaired_access is the owner's play-without-pairing choice (off by default), kept even while the player is stopped; server is the connected server's JSON-escaped name or null. soft_sync is the method the player uses from its next stream on to close small sync errors, continuous or whole_frame; while the player is stopped it is the stored choice; null when none was made, when the stored choice cannot be read and when the player is too old to report it. soft_sync_methods lists the methods the player has, null while it is not running and when it is too old to report them. While a stream runs, seven fields say how well the player keeps in time with the server: sync_error_us (integer, microseconds) is how far the audio judged last was off before it was corrected, positive when this player runs ahead of the server and negative when it lags; correction_ppm (number with three decimals, parts per million) is how much it corrects, positive when it makes the audio longer and so slows playback down and negative when it makes it shorter, near the clocks' drift rather than 0 in sync, and 0 while a hard correction runs; hard_syncs (integer) counts the stream's losses of sync by more than 5 ms, not the alignment at its start or after a seek; underruns (integer) counts how often the output ran dry in the stream, so that audio played more than 5 ms later than the audio before it reached, silences too close together to tell apart as one, most of them losses of sync as well; clipped_samples (integer) counts the samples of the stream, over both channels, that the continuous method wrote at full scale because the resampled audio went past it, always 0 with whole_frame; clock_uncertainty_us (integer, microseconds, never negative) is the standard deviation of the estimate of the server's clock; clock_round_trip_us (integer, microseconds, never negative) is the round trip of the latest clock measurement, the fastest of a few exchanges. All seven are null while no stream runs and when the installed player is too old to report them, clipped_samples also when the player was built without the continuous method; in a running stream the clock fields are null until the clock is measured, and the others until the first audio is aligned, at the start and again after a seek. Never contains pairing material. Read-only; other methods receive 405.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -2826,6 +2826,61 @@
       "$ref": "#/components/responses/Error"
      },
      "405": {
+      "$ref": "#/components/responses/Error"
+     },
+     "503": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/sendspin/soft-sync": {
+   "put": {
+    "tags": [
+     "Integrations"
+    ],
+    "summary": "Set the soft sync method",
+    "description": "Sets how the player closes small sync errors. Body: {\"method\": \"continuous\"|\"whole_frame\"}. continuous, the default, resamples all audio by a few parts per million, so that no error is left alone; whole_frame inserts and drops single frames, which takes far less CPU time but leaves an error of about a frame. Set both speakers of a stereo pair to the same method. Stored by the supervisor and handed to the running player, which uses it from the next stream on and is not restarted. A server can keep one stream across a seek and from one track to the next; the choice then applies once playback has been stopped and started again. When the choice cannot be stored or the player refuses it, the earlier one stays; when the player does not confirm it within a second, the new one stays stored, because the player may follow it all the same. A player from an older audio payload runs without the choice, which applies again with a newer one. Returns data.soft_sync. Authenticated and CSRF-checked like every changing request; 400 for a missing or unknown method, 409 while Sendspin is disabled and for a method the installed player does not have, 501 when the image has no Sendspin player, 503 when the player is not running yet, when the choice could not be changed, and when it is saved but the player has not confirmed it.",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/Csrf"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": ["method"],
+        "properties": {
+         "method": {
+          "type": "string",
+          "enum": ["continuous", "whole_frame"]
+         }
+        },
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "$ref": "#/components/responses/Success"
+     },
+     "400": {
+      "$ref": "#/components/responses/Error"
+     },
+     "403": {
+      "$ref": "#/components/responses/Error"
+     },
+     "405": {
+      "$ref": "#/components/responses/Error"
+     },
+     "409": {
+      "$ref": "#/components/responses/Error"
+     },
+     "501": {
       "$ref": "#/components/responses/Error"
      },
      "503": {

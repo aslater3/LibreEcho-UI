@@ -13,7 +13,7 @@
 //   * the loss is also noticed by a progress poll with no writes in flight;
 //   * rearm_stream() opens a strictly higher generation and audio flows again;
 //   * a dead engine gets a bounded number of re-arm attempts, then the companion
-//     waits for the next stream start instead of retrying forever;
+//     waits for the next stream start or seek instead of retrying forever;
 //   * a stream that ends while lost does not re-arm.
 
 #include "engine_sink_session.h"

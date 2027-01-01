@@ -675,23 +675,96 @@ async function integrationsPage() {
 /*
  * Sendspin card detail: live player status and the pairing token. The token is
  * fetched only when the owner asks, shown in a read-only field with Copy and
- * Hide, and never stored in localStorage, state or the page after Hide.
+ * Hide, and never stored in localStorage, state or the page after Hide. Its box
+ * lies beside the part that is drawn again, so a new status does not take it away.
+ *
+ * The player names its soft sync methods only once it runs. While it starts, and
+ * after a failed look, the card therefore looks again, for 30 s at most, or once
+ * more when the browser held the page back for longer. The device serves nothing
+ * else while it waits for a player that hangs, until it gives up after 5 s
+ * (io_timeout_ms in adapter_client.c). So no look follows a first answer that took
+ * nearly as long, or a later one that took over 1 s. In a page hidden meanwhile the
+ * browser may have held back the answer: one last look then.
  */
-async function sendspinDetail(){
-  let s;
+const SENDSPIN_LOOK_MS=2000,SENDSPIN_LOOK_FOR_MS=30000,SENDSPIN_FIRST_SLOW_MS=4000,SENDSPIN_SLOW_MS=1000;
+let visibilityChanges=0;
+document.addEventListener('visibilitychange',()=>{visibilityChanges++;});
+async function sendspinDetail(since=null,last=false){
+  const generation=state.renderGeneration,page=state.page,asked=performance.now();
+  const look=state.sendspinLook=(state.sendspinLook||0)+1,first=since===null,began=first?asked:since;
+  clearTimeout(state.sendspinTimer);
+  state.sendspinLooking=true;
+  const hiddenBefore=document.hidden,changesBefore=visibilityChanges;
+  let s=null,failure=null;
   try{s=await api('/sendspin');}
-  catch(e){const host=$('#sendspin-detail');if(host)host.innerHTML=`<p class="error-text">${esc(e.message)}</p>`;return;}
+  catch(e){failure=e;}
+  if(look!==state.sendspinLook)return;                                      /* a later look answers for this one */
+  state.sendspinLooking=false;
   const host=$('#sendspin-detail');
-  if(!host)return;                           /* the page changed meanwhile */
-  host.innerHTML=`<div class="status-line"><span class="status-dot ${s.connected?'ok':''}"></span><span>${sendspinStateText(s)}</span></div>
+  if(!host||generation!==state.renderGeneration||page!==state.page)return; /* the page changed meanwhile */
+  let live=$('#sendspin-live');
+  if(failure&&!live){host.innerHTML=`<p class="error-text">${esc(failure.message)}</p>`;return;}
+  if(failure||s.state==='starting'){
+    const now=performance.now(),slow=now-asked>(first?SENDSPIN_FIRST_SLOW_MS:SENDSPIN_SLOW_MS);
+    const paused=slow&&(hiddenBefore||visibilityChanges!==changesBefore);
+    const unreachable=failure instanceof TypeError;                         /* fetch() without an answer */
+    const goesOn=(unreachable||!slow)&&now+SENDSPIN_LOOK_MS-began<=SENDSPIN_LOOK_FOR_MS;
+    if(!last&&(goesOn||paused))
+      state.sendspinTimer=setTimeout(async()=>{
+        if(generation===state.renderGeneration&&page===state.page)await sendspinDetail(began,!goesOn);
+      },SENDSPIN_LOOK_MS);
+    else if(failure)toast(failure.message,true);
+  }
+  if(failure)return;
+  if(!live){
+    host.innerHTML='<div id="sendspin-live"></div><div id="sendspin-token" hidden></div>';
+    live=$('#sendspin-live');
+  }else if(!first&&s.state==='starting'&&live.dataset.state==='starting')return; /* nothing new to draw */
+  live.dataset.state=s.state;
+  live.innerHTML=`<div class="status-line"><span class="status-dot ${s.connected?'ok':''}"></span><span>${sendspinStateText(s)}</span></div>
     <p class="muted">Music Assistant finds this speaker on your network. To add it, pair it there with this speaker's pairing token.</p>
     <div class="button-row"><button class="secondary-btn" id="sendspin-pair">Show pairing token</button><button class="secondary-btn" id="sendspin-unpair">Forget paired servers</button></div>
     <label class="sound-row${s.unpaired_access?' on':''}"><input type="checkbox" id="sendspin-unpaired"${s.unpaired_access?' checked':''}> Play without pairing (off)</label>
     <p class="muted">When on, any Music Assistant server on your network can play to this speaker, including ones that have not paired. Paired servers work either way.</p>
-    <div id="sendspin-token" hidden></div>`;
+    ${softSyncField(s)}`;
   $('#sendspin-pair').onclick=showSendspinToken;
   $('#sendspin-unpair').onclick=forgetSendspinServers;
   $('#sendspin-unpaired').onchange=setSendspinUnpaired;
+  const softSync=$('#sendspin-soft-sync');
+  if(softSync){softSync.dataset.reported=s.soft_sync||'';softSync.onchange=setSendspinSoftSync;}
+}
+/* The player's soft sync method, offered while it has more than one. No method
+   is selected while the stored choice cannot be read. */
+function softSyncField(s){
+  const methods=s.soft_sync_methods||[];
+  if(methods.length<2)return '';
+  const names={continuous:tr('sendspin.soft_sync.continuous','Continuous (recommended)'),whole_frame:tr('sendspin.soft_sync.whole_frame','Low CPU')};
+  return `<label class="field"><span>${tr('sendspin.soft_sync','Playback sync')}</span><select id="sendspin-soft-sync">${s.soft_sync?'':'<option value="" selected disabled></option>'}${methods.map(m=>`<option value="${esc(m)}"${m===s.soft_sync?' selected':''}>${esc(names[m]||m)}</option>`).join('')}</select></label>
+    <p class="muted">${tr('sendspin.soft_sync.help','Applies once playback restarts. In a stereo pair, set both speakers the same.')}</p>`;
+}
+/* Saved at once. After an error the list goes back to what the device named last,
+   and the card asks again: the choice may have been refused, or saved without the
+   player's answer. The list stays with the latest choice until that one fails. */
+async function setSendspinSoftSync(e){
+  const select=e.target,choice=state.sendspinChoice={};
+  let saved;
+  try{saved=(await api('/sendspin/soft-sync',{method:'PUT',body:JSON.stringify({method:select.value})})).soft_sync;}
+  catch(err){
+    toast(err.message,true);
+    if(choice===state.sendspinChoice){
+      state.sendspinChoice=null;
+      select.value=select.dataset.reported;
+      await sendspinDetail();
+    }
+    return;
+  }
+  const list=$('#sendspin-soft-sync');            /* perhaps drawn again while saving */
+  if(list){
+    list.dataset.reported=saved;
+    if(!state.sendspinChoice||choice===state.sendspinChoice)list.value=saved;
+  }
+  toast(tr('sendspin.soft_sync.saved','Playback sync setting saved'));
+  if(state.sendspinLooking)await sendspinDetail(); /* that answer may be from before the change */
 }
 /* Owner's play-without-pairing switch. Turning it on is confirmed first; the
    box is put back if the change is refused. */
@@ -700,6 +773,8 @@ async function setSendspinUnpaired(e){
   if(enabled&&!confirm('Let Music Assistant servers play without pairing?\n\nAny server on your network can then stream audio to this speaker until you turn this off. Paired servers are not affected.')){box.checked=false;return;}
   try{await api('/sendspin/unpaired-access',{method:'PUT',body:JSON.stringify({enabled})});}
   catch(err){box.checked=!enabled;toast(err.message,true);return;}
+  const shown=$('#sendspin-unpaired');             /* perhaps drawn again while saving */
+  if(shown)shown.checked=enabled;
   toast(enabled?'Play without pairing is on':'Play without pairing is off');
   await sendspinDetail();
 }
@@ -708,6 +783,7 @@ async function forgetSendspinServers(){
   if(!confirm('Forget every Music Assistant server paired with this speaker?\n\nThe speaker gets a new pairing token, and each server has to pair again with it.'))return;
   try{await api('/sendspin/unpair',{method:'POST',body:'{}'});}
   catch(e){toast(e.message,true);return;}
+  hideSendspinToken();
   toast('Paired servers forgotten. Pair again with the new token.');
   await sendspinDetail();
 }
@@ -721,5 +797,9 @@ async function showSendspinToken(){
   box.innerHTML=`<label class="field"><span>Pairing token. Anyone with it can pair a server with this speaker, so keep it private.</span><input id="sendspin-token-value" readonly autocomplete="off" spellcheck="false" value="${esc(token)}"></label>
     <div class="button-row"><button class="secondary-btn" id="sendspin-token-copy">Copy</button><button class="secondary-btn" id="sendspin-token-hide">Hide</button></div>`;
   $('#sendspin-token-copy').onclick=async()=>{try{await copyTextCompat(token);toast('Pairing token copied');}catch(e){toast(e.message,true);}};
-  $('#sendspin-token-hide').onclick=()=>{box.innerHTML='';box.hidden=true;token='';};
+  $('#sendspin-token-hide').onclick=()=>{hideSendspinToken();token='';};
+}
+function hideSendspinToken(){
+  const box=$('#sendspin-token');
+  if(box){box.innerHTML='';box.hidden=true;}
 }

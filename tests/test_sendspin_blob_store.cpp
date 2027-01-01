@@ -3,11 +3,16 @@
 // file replacement, key validation and fail-closed parsing. No SDK.
 #include "blob_store.h"
 
+#include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
+#include <new>
 #include <string>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -15,6 +20,44 @@ using libreecho::sendspin::BlobStore;
 
 static int failures = 0;
 #define REQUIRE(c, m) do { if (!(c)) { std::fprintf(stderr, "FAIL: %s\n", m); ++failures; } } while (0)
+
+// These definitions replace the library's for this program, so the store runs
+// unchanged: a directory sync can fail, and every freed block is searched for the
+// secret while g_watch_frees is set.
+static bool g_fail_directory_sync = false;
+static bool g_watch_frees = false;
+static size_t g_leaks = 0;
+static constexpr char kSecret[] = "the player's own private key 32b";
+static constexpr char kSecretHex[] = "74686520706c61796572";
+
+extern "C" int fsync(int fd) {
+    struct stat st{};
+    if (g_fail_directory_sync && ::fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int>(::syscall(SYS_fsync, fd));
+}
+
+static constexpr size_t kBlockHeader = alignof(std::max_align_t);
+
+void* operator new(size_t size) {
+    auto* block = static_cast<unsigned char*>(std::malloc(kBlockHeader + size));
+    if (block == nullptr) throw std::bad_alloc();
+    std::memcpy(block, &size, sizeof(size));
+    return block + kBlockHeader;
+}
+void operator delete(void* p) noexcept {
+    if (p == nullptr) return;
+    auto* block = static_cast<unsigned char*>(p) - kBlockHeader;
+    size_t size = 0;
+    std::memcpy(&size, block, sizeof(size));
+    if (g_watch_frees && (::memmem(p, size, kSecret, 10) != nullptr ||
+                          ::memmem(p, size, kSecretHex, sizeof(kSecretHex) - 1) != nullptr))
+        ++g_leaks;
+    std::free(block);
+}
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
 
 static mode_t mode_of(const std::string& path) {
     struct stat st{};
@@ -82,6 +125,47 @@ int main() {
     reopened = BlobStore::open(path, &error);
     REQUIRE(reopened && !reopened->load("rec_0") && reopened->load("keypair") == key,
             "erase not durable or removed the wrong key");
+
+    // A directory sync that fails after the rename is reported, but the file already
+    // holds the new state: the next save must not bring the old one back.
+    const std::vector<uint8_t> newer = {'n', 'e', 'w'};
+    REQUIRE(store->save("rec_0", rec.data(), rec.size()), "save failed");
+    g_fail_directory_sync = true;
+    REQUIRE(!store->save("rec_0", newer.data(), newer.size()), "failed directory sync not reported");
+    REQUIRE(!store->erase("keypair"), "failed directory sync not reported by erase");
+    g_fail_directory_sync = false;
+    REQUIRE(store->load("rec_0") == newer && !store->load("keypair"), "store disagrees with its file");
+    REQUIRE(store->save("rec_2", rec.data(), rec.size()), "save after a failed directory sync");
+    reopened = BlobStore::open(path, &error);
+    REQUIRE(reopened && reopened->load("rec_0") == newer, "replaced blob came back");
+    REQUIRE(reopened && !reopened->load("keypair"), "erased blob came back");
+
+    // Nothing the store frees still holds a key: not on open, replace, erase or a
+    // failed write, nor when the store itself goes.
+    {
+        const auto* secret = reinterpret_cast<const uint8_t*>(kSecret);
+        REQUIRE(store->save("keypair", secret, 32), "save failed");
+        g_watch_frees = true;
+        auto watched = BlobStore::open(path, &error);
+        const size_t after_open = g_leaks;
+        const bool replaced = watched && watched->save("keypair", key.data(), key.size()) &&
+                              watched->save("keypair", secret, 32) && watched->save("rec_0", nullptr, 0);
+        const size_t after_replace = g_leaks;
+        ::chmod(dir.c_str(), 0500);
+        const bool refused = watched && (::geteuid() == 0 || !watched->save("rec_0", secret, 32));
+        ::chmod(dir.c_str(), 0700);
+        const size_t after_failure = g_leaks;
+        const bool erased = watched && watched->erase("keypair") && watched->save("rec_0", secret, 32);
+        const size_t after_erase = g_leaks;
+        watched.reset();
+        g_watch_frees = false;
+        REQUIRE(replaced && refused && erased, "watched steps failed");
+        REQUIRE(after_open == 0, "open frees key material unwiped");
+        REQUIRE(after_replace == after_open, "a replaced blob is freed unwiped");
+        REQUIRE(after_failure == after_replace, "a failed write frees key material unwiped");
+        REQUIRE(after_erase == after_failure, "an erased blob is freed unwiped");
+        REQUIRE(g_leaks == after_erase, "a closed store frees key material unwiped");
+    }
 
     // Keys cannot be malformed; oversized blobs refused.
     for (const char* bad : {"", "../keypair", "a b", "UPPER", "x\ny",
