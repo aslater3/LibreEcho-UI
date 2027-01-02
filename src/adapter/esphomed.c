@@ -44,6 +44,7 @@
 #define JOBS 8
 #define JOB_TIMER 7
 #define JOB_TIMER_RETIRED 8
+#define JOB_TIMER_STOP 23
 /* micd beam snapshot for the opt-in directional listening cue (ledd
  * "listening_direction"); the same source the wake and local voice cues use.
  * One query is in flight at a time and a snapshot older than
@@ -392,7 +393,7 @@ static void duck_hold_tick(void){
 /* Derive the hold and level paths from the system bus directory. */
 static void duck_paths(void){const char *slash=strrchr(S.bus_path,'/');int dir=slash?(int)(slash-S.bus_path):0;S.duck_hold_path[0]=S.duck_volume_path[0]=0;
  if(!slash||dir>200)return;snprintf(S.duck_hold_path,sizeof S.duck_hold_path,"%.*s/duck.hold",dir,S.bus_path);snprintf(S.duck_volume_path,sizeof S.duck_volume_path,"%.*s/duck.volume",dir,S.bus_path);}
-static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;duck_release();if(notify)(void)announce_done(0);playback_stopped();esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=S.server_heard=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
+static void turn_clear(const char *result,int notify){int active=S.turn||S.playing,server=S.server_turn;for(unsigned i=0;i<JOBS;i++)if(S.jobs[i].kind==JOB_TIMER_STOP)io_close(&S.jobs[i]);duck_release();if(notify)(void)announce_done(0);playback_stopped();esp_playback_close(&S.playback);S.playing=S.turn=S.continue_turn=S.run_end=S.early_tts=S.announcement=S.pipeline=S.tts_done=S.server_turn=S.server_heard=0;S.next_url[0]=S.tts_url[0]=S.conversation[0]=0;snprintf(S.result,sizeof S.result,"%s",result);S.result_time=time(NULL);
  /* A server-wake stream ends by timeout or HA error; retry after a second so a rejected run cannot spin. */
  if(server)S.server_retry=S.now+1000;
  /* One voice event per opened turn (wake, announcement or continued turn). */
@@ -564,11 +565,31 @@ static int provision(struct client *c,const void *p,size_t n){struct ep_reader r
  if(c->mode==1&&!mbedtls_base64_encode((unsigned char*)base64,sizeof base64,&z,key,32)&&z==44){base64[z]=0;if(config_set_string("esphome_noise_key",base64)==0){memcpy(S.psk,key,32);S.provisioned=1;ok=1;}}
  struct ep_writer w={b,sizeof b,0,0};ep_uint(&w,1,ok);int rc=send_writer(c,125,&w);mbedtls_platform_zeroize(key,sizeof key);mbedtls_platform_zeroize(base64,sizeof base64);if(ok){/* current encrypted session can read its ack; all sessions reconnect */for(unsigned i=0;i<CLIENTS;i++)if(S.clients[i].fd>=0)S.clients[i].closing=1;}return rc;
 }
+/* #505: HA has finished an expired timer; timerd alone owns its ring.
+ * Only complete stop/dismiss utterances (not music, negation or cancellation
+ * of a pending timer) may dismiss it. No transcript is stored here. */
+static int timer_stop_phrase(const char *input){
+ static const char *const phrases[]={"stop","stop it","dismiss","stop timer","stop the timer","dismiss timer","dismiss the timer","turn off the timer","turn the timer off"};
+ char text[256];size_t n=0,used=0;for(const unsigned char *p=(const unsigned char*)input;*p;p++){
+  if(++used>=sizeof text)return 0;
+  if(isalpha(*p)){text[n++]=(char)tolower(*p);}
+  else if(isspace(*p)||*p=='.'||*p=='!'||*p=='?'||*p==','){if(n&&text[n-1]!=' ')text[n++]=' ';}
+  else return 0;
+ }
+ if(n&&text[n-1]==' ')n--;text[n]=0;char *command=text;
+ if(!strncmp(command,"please ",7))command+=7;
+ n=strlen(command);if(n>7&&!strcmp(command+n-7," please"))command[n-7]=0;
+ for(unsigned i=0;i<NELEM(phrases);i++)if(!strcmp(command,phrases[i]))return 1;return 0;
+}
+static int timer_stop_pending(void){for(unsigned i=0;i<JOBS;i++)if(S.jobs[i].fd>=0&&S.jobs[i].kind==JOB_TIMER_STOP)return 1;return 0;}
 static int event_data(const void *p,size_t n,const char *name,char *out,size_t cap){struct ep_reader r;struct ep_field f;unsigned count=0;ep_reader_init(&r,p,n);out[0]=0;while(ep_next(&r,&f)>0)if(f.number==2&&f.wire==2){char k[64],v[1024];if(++count>32||valid_proto(f.data,f.length)||ep_get_text(f.data,f.length,1,k,sizeof k)||ep_get_text(f.data,f.length,2,v,sizeof v))return -1;if(!strcmp(k,name)){if(strlen(v)>=cap)return -1;memcpy(out,v,strlen(v)+1);return 1;}}return r.error?-1:0;}
 static void voice_event(const void *p,size_t n){unsigned event=(unsigned)ep_get_uint(p,n,1,0);char v[1024];if(!S.turn)return;
  if(event_data(p,n,"url",v,sizeof v)<0){cancel_turn("bad_event");return;}if(v[0])snprintf(S.tts_url,sizeof S.tts_url,"%s",v);
  /* Speech text (#398): STT_END carries the transcript, TTS_START the reply text. Published only with the owner setting. */
  if(S.speech_text&&(event==4||event==7)){char t[TEXT_VALUE_MAX];if(event_data(p,n,"text",t,sizeof t)>0)text_set(event==4?TEXT_TRANSCRIPT_KEY:TEXT_REPLY_KEY,t);}
+ /* Recognition is independent of the optional speech-text sensors. A zero
+  * dismissal or failed IPC leaves the HA pipeline completely unchanged. */
+ if(event==4&&S.pipeline&&!S.announcement&&event_data(p,n,"text",v,sizeof v)>0&&timer_stop_phrase(v)&&!S.timer_pending&&!timer_stop_pending())(void)job(S.timer_path,"dismiss_remote","{}",JOB_TIMER_STOP,0);
  if(event==0){cancel_turn("ha_error");return;}if(event==12)capture_end();if(event==3||event==10)S.server_heard=1;
  if(event==6){if(event_data(p,n,"conversation_id",S.conversation,sizeof S.conversation)<0){cancel_turn("bad_event");return;}if(event_data(p,n,"continue_conversation",v,sizeof v)<0){cancel_turn("bad_event");return;}S.continue_turn=!strcmp(v,"1");}
  if(event==100){if(event_data(p,n,"tts_start_streaming",v,sizeof v)<0){cancel_turn("bad_event");return;}S.early_tts=!strcmp(v,"1");}
@@ -664,7 +685,7 @@ static int dispatch(unsigned idx,unsigned type,const unsigned char *p,size_t n){
  default:return 0;}
 }
 static int process_rx(unsigned idx){struct client *c=&S.clients[idx];unsigned packets=0;
- while(c->rx_n&&packets++<32){size_t used,len;unsigned type;int rc;if(c->mode<0){if(c->rx[0]==1){c->mode=1;c->phase=0;}else if(c->rx[0]==0&&S.plaintext&&!S.provisioned){c->mode=0;c->phase=2;}
+ while(c->rx_n&&packets++<32){if(S.owner==(int)idx&&timer_stop_pending())return 0;size_t used,len;unsigned type;int rc;if(c->mode<0){if(c->rx[0]==1){c->mode=1;c->phase=0;}else if(c->rx[0]==0&&S.plaintext&&!S.provisioned){c->mode=0;c->phase=2;}
  /* Real ESPHome answers a plaintext hello on an encrypted API with a Noise-framed
   * "\1Bad indicator byte"; clients map the 0x01 preamble to "requires encryption"
   * and Home Assistant then asks for the key instead of claiming the YAML lacks api:. */
@@ -721,7 +742,12 @@ static void capture_tick(void){if(S.turn!=2||S.owner<0)return;if(mic_muted()){st
 }
 static void ble_job_done(struct io *j,int rc){int ok=0;if(rc>0&&j->kind==LE_BLE_JOB_POLL){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);if(ok){unsigned char out[2048];size_t m=le_ble_proxy_poll_result(&B,j->rx,j->rx_n,out,sizeof out);if(m&&B.owner>=0)(void)send_msg(&S.clients[B.owner],LE_BLE_PROXY_MSG_RAW_ADVS,out,m);}}io_close(j);}
 static void ble_tick(void){char args[160];for(unsigned n=0;n<3;n++){int k=le_ble_proxy_due(&B,S.now,args,sizeof args);if(!k)break;(void)job(LE_ADAPTER_BLUETOOTH_SOCK,k==LE_BLE_JOB_LEASE?"proxy_scan":"adverts",args,k,0);}}
-static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i];if(j->stage==3&&j->kind==JOB_TIMER){if(S.timer_pending)continue;if(io_connect(j,S.timer_path)<0){io_close(j);continue;}j->stage=1;j->deadline=S.now+500;}if(j->fd<0)continue;int rc=io_tick(j);if(!rc)continue;if(j->kind==LE_BLE_JOB_POLL||j->kind==LE_BLE_JOB_LEASE){ble_job_done(j,rc);continue;}if(j->kind==JOB_MIC_BEAMS){if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;}if(S.direction_turn&&(S.turn==1||S.turn==2))direction_result(rc>0?j->rx:NULL);io_close(j);continue;}int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);}if(ok){
+static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i];if(j->stage==3&&j->kind==JOB_TIMER){if(S.timer_pending)continue;if(io_connect(j,S.timer_path)<0){io_close(j);continue;}j->stage=1;j->deadline=S.now+500;}if(j->fd<0)continue;int rc=io_tick(j);if(!rc)continue;if(j->kind==LE_BLE_JOB_POLL||j->kind==LE_BLE_JOB_LEASE){ble_job_done(j,rc);continue;}if(j->kind==JOB_MIC_BEAMS){if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);if(end)*end=0;}if(S.direction_turn&&(S.turn==1||S.turn==2))direction_result(rc>0?j->rx:NULL);io_close(j);continue;}int ok=0;if(rc>0){char *end=memchr(j->rx,'\n',j->rx_n);*end=0;(void)json_get_bool(j->rx,"ok",&ok);}
+ /* Hold subsequent owner frames in the existing bounded RX buffer for at
+  * most this job's 500 ms deadline. Only an acknowledged positive dismissal
+  * suppresses HA's now-stale 'timer not found' reply. */
+ if(j->kind==JOB_TIMER_STOP){int dismissed=0;int stopped=ok&&json_valid_object(j->rx,strlen(j->rx))&&json_get_int(j->rx,"dismissed",&dismissed)==1&&dismissed>0;io_close(j);if(stopped&&S.turn&&S.pipeline){cancel_turn("success");S.cancel_guard=S.now+1500;}continue;}
+ if(ok){
  if(j->kind==1){int muted,volume;if(json_get_bool(j->rx,"muted",&muted)>0&&json_get_int(j->rx,"volume",&volume)>0&&volume>=0&&volume<=100){S.muted=muted;S.volume=volume;S.last_audio_status=S.now;int reply;S.reply_volume=json_get_int(j->rx,"reply_volume",&reply)>0&&reply>=0&&reply<=100?reply:volume;}}
  if(j->kind==2){int playing=0,paused=0;(void)json_get_bool(j->rx,"playing",&playing);(void)json_get_bool(j->rx,"paused",&paused);S.radio_state=paused?3:playing?2:1;}
  if(j->kind==9){S.led_master=j->target;S.led_master_known=1;}
