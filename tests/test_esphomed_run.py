@@ -45,6 +45,7 @@ with tempfile.TemporaryDirectory(prefix='esphomed-suite-',dir=scratch) as direct
   'pacing':['tests/test_esphomed_playback_pacing.c','src/adapter/radio_resample.c'],
   'queue':['tests/test_esphomed_queue.c']+common,
   'timer-lifecycle':['tests/test_esphomed_timer_lifecycle.c']+common,
+  'timer-stop':['tests/test_esphomed_timer_stop.c']+common,
   'idle':['tests/test_esphomed_idle.c']+common,
   'duck-hold':['tests/test_esphomed_duck_hold.c']+common,
  }
@@ -53,6 +54,9 @@ with tempfile.TemporaryDirectory(prefix='esphomed-suite-',dir=scratch) as direct
   if name=='timer-lifecycle':
    for case in ['unsubscribe-full','disconnect-full','reconnect-full','reconnect-before-clear','sent-before-clear','sent-full','other-jobs-full','cleanup-retry','reconnect-adapter-capacity']:
     with tempfile.TemporaryDirectory(prefix='timer-',dir=d) as private:run([binary,case,private],env)
+  elif name=='timer-stop':
+   for case in ['success','bare','polite','sensors','unrelated','negated','pending','new-timer','zero','rejected','malformed','timeout','missing','pool-full','cancelled']:
+    with tempfile.TemporaryDirectory(prefix='timer-stop-',dir=d) as private:run([binary,case,private],env)
   elif name=='duck-hold':
    for case in ['off-without-custom-level','local-turn-holds-until-playback-ends','turn-clear-and-cancel-release','level-switched-off-mid-turn','server-wake-waits-for-wake-word','no-bus-path-directory']:
     with tempfile.TemporaryDirectory(prefix='duck-',dir=d) as private:run([binary,case,private],env)

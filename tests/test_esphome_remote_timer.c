@@ -115,7 +115,10 @@ int main(void)
     assert(timer_poll_timeout(&ctx, 15000, 1767225600) <= LE_TIMER_RING_SECONDS * 1000LL);
     event(&ctx, 2, "ha-b", 60, 22, 0, 1);
     command(&ctx, "status", "{}", 1); assert(!strstr(response, "ha-b") && strstr(response, "ha-a"));
+    event(&ctx, 0, "ha-pending", 30, 25, 1, 1);
     command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":1"));
+    command(&ctx, "status", "{}", 1); assert(strstr(response, "ha-pending"));
+    event(&ctx, 2, "ha-pending", 30, 25, 1, 1);
     command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":0"));
     assert(le_timer_find(&ctx.timers, local) && le_timer_find(&ctx.timers, alarm));
     event(&ctx, 0, "ha-a", 10, 0, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
@@ -145,6 +148,11 @@ int main(void)
     event(&ctx, 0, "ha-a", 10, 1, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
     event(&ctx, 2, "ha-a", 10, 0, 0, 1);
     assert(le_timer_ringing_count(&ctx.timers) == 1);
+    event(&ctx, 0, "ha-a", 10, 1, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
+    /* #505 voice stop uses exactly this operation, not dismiss/cancel_all. */
+    command(&ctx, "dismiss_remote", "{}", 1); assert(strstr(response, "\"dismissed\":1"));
+    assert(le_timer_ringing_count(&ctx.timers) == 1);
+    assert(le_timer_find(&ctx.timers, alarm));
     event(&ctx, 0, "ha-a", 10, 1, 1, 1); event(&ctx, 3, "ha-a", 10, 0, 0, 1);
     command(&ctx, "dismiss", "{}", 1); assert(strstr(response, "\"dismissed\":2"));
     assert(le_timer_find(&ctx.timers, alarm));
