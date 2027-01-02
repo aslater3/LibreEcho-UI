@@ -63,6 +63,8 @@ with tempfile.TemporaryDirectory(prefix='esphomed-suite-',dir=scratch) as direct
  run([sys.executable,'tests/test_esphome_ffmpeg_wav.py','--http-fixture',d/'http'],env)
  run([sys.executable,'tests/test_esphomed.py'],env)
  run([sys.executable,'tests/test_esphomed_native_lifecycle.py'],env)
+ run([sys.executable,'tests/test_esphomed_barge_in.py','-k','barge_in','-k','fast_restart'],env)
+ run([sys.executable,'tests/test_esphomed_barge_audio.py','-k','buffered_speech','-k','stream_gap'],env)
  run([sys.executable,'tests/test_esphomed_light.py'],env)
  run([sys.executable,'tests/test_esphomed_buttons.py'],env)
  run([sys.executable,'tests/test_esphomed_activity.py'],env)
